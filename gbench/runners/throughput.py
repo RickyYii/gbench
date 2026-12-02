@@ -29,6 +29,7 @@ from ..core.config import (
     cuda_visible_devices_env,
     get_max_model_len,
     serve_args_for,
+    tpu_host,
 )
 from ..core.models import ModelConfig, ModelFormat
 from ..utils import process_groups
@@ -128,7 +129,7 @@ class ThroughputBenchmarkRunner:
         throughput` forces it in SamplingParams, so output_length is honored
         exactly; range_ratio 0.0 means every request is exactly (in, out).
         """
-        return {
+        fingerprint = {
             "engine": "vllm-bench-throughput-offline",
             "shape_deterministic": True,     # range_range_ratio 0.0
             "random_range_ratio": 0.0,
@@ -157,6 +158,12 @@ class ThroughputBenchmarkRunner:
             "seed": 83,
             "multimodal": bool(multimodal),
         }
+        # On a Cloud TPU host no GPU is selected: name the TPU the engine ran
+        # on instead.
+        tpu = None if fingerprint["gpus"] else tpu_host()
+        if tpu is not None:
+            fingerprint["accelerator"] = tpu.record()
+        return fingerprint
 
     def _stamp_run_metadata(self, result: dict, fingerprint: dict) -> None:
         """Attach the fingerprint + a derived duration/validity flag in place.
@@ -367,6 +374,16 @@ class ThroughputBenchmarkRunner:
         if self._first_run:
             self._first_run = False
             return  # No wait needed for first run
+        # A Cloud TPU host has no GPU memory to poll (this wait would sleep
+        # its full timeout before every configuration): the previous engine's
+        # chips are free once it has exited.
+        tpu = None if self._offline_gpus() else tpu_host()
+        if tpu is not None:
+            logger.info(
+                f"Cloud TPU host ({tpu.accelerator_type}): "
+                "no GPU memory to wait for"
+            )
+            return
 
         import subprocess
 

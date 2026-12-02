@@ -574,15 +574,20 @@ class ServingEnvironment:
     #: Golden Set server, then config.serve_args_for (the tool-call and reasoning parsers on that
     #: server, --vllm-serve-args on every server).
     serve_args: Optional[Tuple[str, ...]] = None
-    #: The engine a server gbench launches runs (utils.dependency_checks.vllm_engine_record):
-    #: {"vllm_version": the vllm package version of gbench's interpreter, "cli_override": the
-    #: GBENCH_VLLM_BIN command when set, else None}. The interpreter's own path is left out: it
-    #: names a host, not an engine.
+    #: The engine a server gbench launches runs
+    #: (utils.dependency_checks.vllm_engine_record): {"vllm_version": the vllm
+    #: package version of gbench's interpreter, "cli_override": the
+    #: GBENCH_VLLM_BIN command when set, else None}, plus "platform_plugins"
+    #: (each registered vLLM platform plugin, whether or not vLLM activated it
+    #: on this host, as "package version" strings) when any are registered.
+    #: The interpreter's own path is left out: it names a host, not an engine.
     engine: Optional[Dict[str, JSONValue]] = None
     #: The product names of the GPUs the server was given (config.selected_gpus), sorted;
     #: None when no selection was made or nvidia-smi could not name them. The UUIDs are in
     #: metadata.json; they name physical cards, so pinning them would break a series whenever
-    #: the same model ran on another card of the same kind.
+    #: the same model ran on another card of the same kind. On a Cloud TPU
+    #: host, which selects no GPU, the TPU generation once per chip the server
+    #: shards over (``_tpu_models``).
     gpu_models: Optional[Tuple[str, ...]] = None
 
     def to_dict(self) -> Dict[str, JSONValue]:
@@ -1051,8 +1056,9 @@ def build_serving_environment(config: ConfigLike, context: str = "perf") -> Serv
     # Deferred for the same reason the other core imports here are:
     # `.config` builds a LogManager on construction, and this module is
     # read by the changelog gate in CI where nothing may touch disk.
-    from .config import get_max_model_len, serve_args_for
+    from .config import get_max_model_len, serve_args_for, tpu_host
 
+    selected = tuple(getattr(config, "selected_gpus", None) or ())
     return ServingEnvironment(
         gbench_started_server=True,
         endpoint=None,
@@ -1066,7 +1072,10 @@ def build_serving_environment(config: ConfigLike, context: str = "perf") -> Serv
         max_model_len=_served_context(config, context, get_max_model_len),
         serve_args=_applied_serve_args(config, context, serve_args_for),
         engine=_engine_record(),
-        gpu_models=_gpu_models(tuple(getattr(config, "selected_gpus", None) or ())),
+        gpu_models=(
+            _gpu_models(selected) if selected
+            else _tpu_models(config, tpu_host)
+        ),
     )
 
 
@@ -1094,17 +1103,31 @@ def _served_context(config: ConfigLike, context: str, get_max_model_len) -> Unio
 
 
 def _engine_record() -> Dict[str, JSONValue]:
-    """The engine a server gbench launches runs, from the record the runners write
-    (``vllm_engine_record``: package metadata, vLLM is not imported): the vllm version of
-    gbench's interpreter and the ``GBENCH_VLLM_BIN`` command when it replaces that engine."""
+    """The engine a server gbench launches runs, from the record the runners
+    write (``vllm_engine_record``: package metadata, vLLM is not imported): the
+    vllm version of gbench's interpreter, the ``GBENCH_VLLM_BIN`` command when
+    it replaces that engine, and, when any platform plugin is registered with
+    vLLM (an out-of-tree backend, whether or not vLLM activated it on this
+    host), each one as a "package version" string. With none registered (the
+    in-tree platforms) no key is added, so those ids do not move."""
     from ..utils.dependency_checks import VLLM_BIN_ENV, vllm_engine_record
 
     record = vllm_engine_record()
-    return {
+    out: Dict[str, JSONValue] = {
         "vllm_version": record.get("package_version"),
-        "cli_override": (list(record.get("cli") or [])
-                         if record.get("cli_source") == VLLM_BIN_ENV else None),
+        "cli_override": (
+            list(record.get("cli") or [])
+            if record.get("cli_source") == VLLM_BIN_ENV
+            else None
+        ),
     }
+    plugins: List[JSONValue] = [
+        f"{p.get('package') or p.get('name')} {p.get('version') or '?'}"
+        for p in (record.get("platform_plugins") or [])
+    ]
+    if plugins:
+        out["platform_plugins"] = plugins
+    return out
 
 
 @lru_cache(maxsize=None)
@@ -1135,6 +1158,24 @@ def _gpu_models(uuids: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     if not all(u in names for u in uuids):
         return None
     return tuple(sorted(names[u] for u in uuids))
+
+
+def _tpu_models(config: ConfigLike, tpu_host) -> Optional[Tuple[str, ...]]:
+    """What gpu_models pins for a run that selected no GPU: on a Cloud TPU
+    host (tpu_host, from .config), the TPU generation of its slice once per
+    chip the server shards over (``num_gpus``), as a GPU run names each card
+    it was given: ("TPU v6e", "TPU v6e") for two chips of a v6e-4 or a v6e-8
+    host. The slice size is left out, as a GPU run leaves out the cards it
+    was not given. None on any other host, and when the chip count is
+    unknown."""
+    tpu = tpu_host()
+    chips = getattr(config, "num_gpus", None)
+    if tpu is None or not chips:
+        return None
+    family, _, size = tpu.accelerator_type.rpartition("-")
+    if not (family and size.isascii() and size.isdigit()):
+        family = tpu.accelerator_type
+    return (f"TPU {family}",) * int(chips)
 
 
 def _without_environment(

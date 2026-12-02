@@ -54,10 +54,43 @@ too few idle GPUs is an error that names the busy ones. The server runs with
 pre-flight process check looks only at them, and metadata.json records them (`selected_gpus`,
 `parallel`). `--dry-run` shows the selection; a busy GPU is advisory there.
 
+### Cloud TPU hosts
+
+On a host with no NVIDIA GPU whose environment sets `TPU_ACCELERATOR_TYPE` (the Cloud TPU type,
+for example `v6e-4`; GKE sets it in a TPU container, elsewhere set it yourself), `--num-gpus` is the
+number of TPU chips the local server shards the model over: 1, 2, 4, 8 or 16, and at most the
+host's chips (`TPU_CHIPS_PER_HOST_BOUNDS`, else the chip devices gBench can see; when neither is
+available, the count is not checked against the host). The GPU tiers and VRAM checks above assume
+80GB GPUs and do not apply; vLLM checks the fit when it loads the model. No GPU is selected, so
+metadata.json and each performance result record the TPU as `accelerator` (results under `server`,
+offline throughput under `run_fingerprint`) rather than in `selected_gpus`, and the scaffold pins
+the TPU generation once per chip as `gpu_models`. gBench launches vLLM as it does on a GPU host, so
+the vLLM it runs (its own interpreter's, or `GBENCH_VLLM_BIN`) must be a TPU build; vLLM's TPU
+backend asks for `--disable-chunked-mm-input` with a multimodal model, which
+`--vllm-serve-args='--disable-chunked-mm-input'` passes (and the scaffold records). Before it
+answers, a TPU server compiles an XLA program for every batch shape, and again for a multimodal
+model's image path. Its startup timeout is therefore 3 times the one below, at most 2 hours. After
+a server stops, gBench does not wait for GPU memory as it does on a GPU host; the chips are free
+once the server's processes have exited.
+
+### vLLM platform plugins
+
+On every local run, results record any platform plugins registered with vLLM (out-of-tree backends
+in vLLM's `vllm.platform_plugins` entry-point group): `server.vllm.platform_plugins` (and
+`run_fingerprint.vllm.platform_plugins`) lists each registered plugin (`name`, `package`,
+`version`), whether or not vLLM activated it on the host, and is empty when none is registered;
+when non-empty, the scaffold pins each plugin as a `"<package> <version>"` string under
+`serving_environment.engine.platform_plugins`, so a plugin build and an in-tree build never share a
+`scaffold_id`. Plugin metadata is read from gBench's own interpreter, which a `GBENCH_VLLM_BIN`
+override may not use (`cli_source` says so).
+
 ### Server startup timeout
 Server startup timeouts scale dynamically with model size and MoE complexity to account for parallel weight loading and CUDA graph compilation:
 
 TimeoutSeconds = max(600, min(3600, (300 + Parameters (B) * 10) * 3 * 1.3 (if MoE)))
+
+On a Cloud TPU host the timeout is 3 times this, at most 7200 seconds. `GBENCH_SERVER_STARTUP_TIMEOUT`
+(seconds) replaces it on any host. Each server logs the value it got and where the value came from.
 
 ### Context length
 - Performance benchmarks: a uniform `max_model_len=4096`, or with `--campaign` the window sized to that campaign's prompt and output lengths; `--max-model-len` overrides both.

@@ -74,7 +74,9 @@ _ENV_KNOBS = (sorted(base_mod.RUN_SHAPING_GLOBAL_ENV)
               + ["GBENCH_SHARD", "GBENCH_GSM8K_TEMPERATURE", "GBENCH_STRESS_REPS",
                  "GBENCH_STRESS_MAX_QPS", "GBENCH_STRESS_MAX_PROMPTS",
                  "GBENCH_STRESS_MIN_SAMPLES", "GBENCH_STRESS_CLIENT_PROCS", "GBENCH_VLLM_BIN",
-                 "GBENCH_SERVER_PORT", "GBENCH_EVAL_PLUGINS_PATH", "CUDA_VISIBLE_DEVICES"])
+                 "GBENCH_SERVER_PORT", "GBENCH_EVAL_PLUGINS_PATH",
+                 "CUDA_VISIBLE_DEVICES", "TPU_ACCELERATOR_TYPE",
+                 "TPU_CHIPS_PER_HOST_BOUNDS"])
 
 
 @pytest.fixture(autouse=True)
@@ -362,10 +364,18 @@ def test_data_parallel_replicas_move_the_id():
 def test_the_engine_is_pinned(monkeypatch):
     from gbench.utils import dependency_checks as dc
 
-    def record(version, override=None):
-        return lambda: {"cli": override or [sys.executable, "-m", "vllm.entrypoints.cli.main"],
-                        "cli_source": dc.VLLM_BIN_ENV if override else "gbench's interpreter",
-                        "package_version": version, "package_path": "/somewhere/vllm"}
+    def record(version, override=None, plugins=()):
+        return lambda: {
+            "cli": override or [
+                sys.executable, "-m", "vllm.entrypoints.cli.main"
+            ],
+            "cli_source": (
+                dc.VLLM_BIN_ENV if override else "gbench's interpreter"
+            ),
+            "package_version": version,
+            "package_path": "/somewhere/vllm",
+            "platform_plugins": list(plugins),
+        }
 
     monkeypatch.setattr(dc, "vllm_engine_record", record("0.1.0"))
     a = build_performance_scaffold(Pillar.SERVING, _Config())
@@ -376,6 +386,37 @@ def test_the_engine_is_pinned(monkeypatch):
     c = build_performance_scaffold(Pillar.SERVING, _Config())
     assert len({_id(a), _id(b), _id(c)}) == 3
     assert "/somewhere" not in json.dumps(c.pinned)
+    # The same vllm version with a registered platform plugin (an out-of-tree
+    # backend) is pinned as another engine.
+    plugin = {
+        "name": "example",
+        "package": "vllm-example-platform",
+        "version": "0.0.0",
+    }
+    monkeypatch.setattr(
+        dc, "vllm_engine_record", record("0.2.0", plugins=[plugin])
+    )
+    d = build_performance_scaffold(Pillar.SERVING, _Config())
+    assert d.pinned[ENV]["engine"] == {
+        "vllm_version": "0.2.0",
+        "cli_override": None,
+        "platform_plugins": ["vllm-example-platform 0.0.0"],
+    }
+    assert _id(d) != _id(b)
+    # Missing package/version metadata fall back to entry-point name and '?'.
+    fallback = [
+        {"name": "alpha", "package": None, "version": None},
+        {"name": "beta", "package": "vllm-beta", "version": None},
+    ]
+    monkeypatch.setattr(
+        dc, "vllm_engine_record", record("0.2.0", plugins=fallback)
+    )
+    e = build_performance_scaffold(Pillar.SERVING, _Config())
+    assert e.pinned[ENV]["engine"]["platform_plugins"] == [
+        "alpha ?",
+        "vllm-beta ?",
+    ]
+    assert _id(e) != _id(d)
 
 
 def _smi(monkeypatch, stdout, returncode=0):
@@ -406,6 +447,52 @@ def test_unreadable_or_partial_gpu_names_pin_nothing(monkeypatch, stdout, code):
     _smi(monkeypatch, stdout, code)
     sc = build_performance_scaffold(Pillar.SERVING, _Config(selected_gpus=["GPU-a", "GPU-z"]))
     assert sc.pinned[ENV]["gpu_models"] is None
+
+
+def _host(monkeypatch, tpu=None, gpus=0):
+    """A host with `gpus` NVIDIA GPUs whose environment names the Cloud TPU
+    `tpu` (None: none)."""
+    from gbench.core import config as cfg
+    monkeypatch.setattr(cfg, "get_available_gpus", lambda: gpus)
+    if tpu is None:
+        monkeypatch.delenv(cfg.TPU_ACCELERATOR_TYPE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(cfg.TPU_ACCELERATOR_TYPE_ENV, tpu)
+
+
+def _serving(**config):
+    return build_performance_scaffold(Pillar.SERVING, _Config(**config))
+
+
+def test_a_tpu_host_pins_its_tpu_generation_once_per_chip(monkeypatch):
+    _host(monkeypatch, tpu="v6e-4")
+    v6e = _serving(num_gpus=2)
+    assert v6e.pinned[ENV]["gpu_models"] == ["TPU v6e", "TPU v6e"]
+    _host(monkeypatch, tpu="v6e-8")  # the same chips on a larger host
+    assert _id(_serving(num_gpus=2)) == _id(v6e)
+    _host(monkeypatch, tpu="v5litepod-8")
+    v5e = _serving(num_gpus=2)
+    assert v5e.pinned[ENV]["gpu_models"] == ["TPU v5litepod", "TPU v5litepod"]
+    assert _id(v5e) != _id(v6e)
+    assert _serving(num_gpus=8).pinned[ENV]["gpu_models"] == (
+        ["TPU v5litepod"] * 8
+    )
+    # a type without an ASCII digit slice size is kept whole
+    _host(monkeypatch, tpu="v6e")
+    assert _serving(num_gpus=1).pinned[ENV]["gpu_models"] == ["TPU v6e"]
+    _host(monkeypatch, tpu="v6e-\u00b2")
+    assert _serving(num_gpus=1).pinned[ENV]["gpu_models"] == ["TPU v6e-\u00b2"]
+
+
+def test_a_gpu_selection_or_a_gpu_host_pins_no_tpu(monkeypatch):
+    _smi(monkeypatch, "GPU-a, NVIDIA H100 80GB HBM3\n")
+    _host(monkeypatch, tpu="v6e-4")
+    assert _serving(selected_gpus=["GPU-a"]).pinned[ENV]["gpu_models"] \
+        == ["NVIDIA H100 80GB HBM3"]
+    _host(monkeypatch, tpu="v6e-4", gpus=1)  # a GPU visible: not a TPU host
+    assert _serving().pinned[ENV]["gpu_models"] is None
+    _host(monkeypatch)  # no TPU named
+    assert _serving().pinned[ENV]["gpu_models"] is None
 
 
 def test_a_remote_run_pins_none_of_the_server_settings(monkeypatch):

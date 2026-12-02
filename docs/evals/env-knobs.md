@@ -496,8 +496,9 @@ at its start and records it in its result as `eval_limit_plan`.
 - `GBENCH_VLLM_BIN`: replaces the default vLLM command `<python> -m vllm.entrypoints.cli.main`
   (gbench's own interpreter) of every server gbench launches (shell-split). Results record
   `result['server']['vllm']` and `run_fingerprint['vllm']` (`cli`, `cli_source`,
-  `package_version`, `package_path`). A `GBENCH_VLLM_BIN` server may run outside gbench's process
-  tree, so it is checked by its model listing only (no process-tree ownership check).
+  `package_version`, `package_path`, `platform_plugins`). A `GBENCH_VLLM_BIN` server may run
+  outside gbench's process tree, so it is checked by its model listing only (no process-tree
+  ownership check).
 - Performance results record `server` (endpoint, port, port_source, host, host_source,
   endpoint_key_enforced (never the key), gpus, tensor / data parallel size, serve_settings, vllm) and `served_model_id` / `served_model_id_source`. MM results
   record `per_image_tokens` / `per_image_tokens_source` (measured by the preflight on the server;

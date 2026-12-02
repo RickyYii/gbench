@@ -1180,11 +1180,188 @@ def weights_fit_advisory(
                   f"~{usable:.0f}GB usable/GPU.")
 
 
+# Tensor-parallel sizes a local run's --num-gpus may request (GPUs, or TPU
+# chips on a TPU host).
+_VALID_TP_SIZES = frozenset({1, 2, 4, 8, 16})
+
+# -- Cloud TPU hosts --
+# A TPU host has no NVIDIA GPU, so the GPU checks above have nothing to read
+# there. A local run on one is marked by TPU_ACCELERATOR_TYPE, the Cloud TPU
+# type of the slice (for example "v6e-4"), which GKE sets in a TPU container
+# and an operator sets elsewhere (a docker run on a TPU VM). The variable
+# decides, not a device scan: a gbench that runs in its own container beside
+# the vLLM server (GBENCH_VLLM_BIN) sees no TPU device, and other Google PCI
+# devices are not TPU chips.
+TPU_ACCELERATOR_TYPE_ENV = "TPU_ACCELERATOR_TYPE"
+#: Chips per host as "x,y,z" (for example "2,2,1" is 4 chips), set beside
+#: TPU_ACCELERATOR_TYPE.
+TPU_CHIPS_PER_HOST_BOUNDS_ENV = "TPU_CHIPS_PER_HOST_BOUNDS"
+
+
+@dataclass(frozen=True)
+class TpuInfo:
+    """The Cloud TPU a local run serves on (detect_tpu).
+
+    ``chips`` is None when this process cannot count them: no
+    TPU_CHIPS_PER_HOST_BOUNDS and no chip device visible here (a gbench
+    container beside the server's container).
+    """
+
+    accelerator_type: str
+    chips: Optional[int]
+    chips_source: Optional[str]
+
+    def record(self) -> Dict[str, Any]:
+        """The accelerator record of a local TPU run: metadata.json's
+        accelerator, each serving and stress result's server.accelerator and
+        each offline result's run_fingerprint.accelerator."""
+        return {"type": "tpu", "accelerator_type": self.accelerator_type,
+                "chips": self.chips, "chips_source": self.chips_source}
+
+
+def _tpu_chips_from_bounds(raw: Optional[str]) -> Optional[int]:
+    """Chips in a TPU_CHIPS_PER_HOST_BOUNDS value ("2,2,1" is 4), None when
+    unset or malformed."""
+    parts = [p.strip() for p in (raw or "").split(",")]
+    if not all(p.isascii() and p.isdigit() for p in parts):
+        return None
+    chips = 1
+    for p in parts:
+        chips *= int(p)
+    return chips or None
+
+
+def _visible_tpu_chips(dev: str = "/dev") -> int:
+    """TPU chip devices this process can see: /dev/accel<N>, else the numbered
+    VFIO groups /dev/vfio/<N> (the two ways a TPU VM exposes its chips). 0
+    when none are visible."""
+    root = Path(dev)
+    try:
+        accel = [
+            p for p in root.glob("accel*")
+            if p.name.isascii() and p.name[len("accel"):].isdigit()
+        ]
+        if accel:
+            return len(accel)
+        vfio = root / "vfio"
+        if not vfio.is_dir():
+            return 0
+        return len([
+            p for p in vfio.iterdir()
+            if p.name.isascii() and p.name.isdigit()
+        ])
+    except OSError:
+        return 0
+
+
+def detect_tpu() -> Optional[TpuInfo]:
+    """The Cloud TPU of a local run, or None when TPU_ACCELERATOR_TYPE is
+    unset (not a TPU host).
+
+    The chip count comes from TPU_CHIPS_PER_HOST_BOUNDS when it is set, else
+    from the chip devices this process can see, else it stays unknown (None).
+    """
+    accelerator_type = (os.environ.get(TPU_ACCELERATOR_TYPE_ENV) or "").strip()
+    if not accelerator_type:
+        return None
+    chips = _tpu_chips_from_bounds(
+        os.environ.get(TPU_CHIPS_PER_HOST_BOUNDS_ENV)
+    )
+    if chips is not None:
+        return TpuInfo(accelerator_type, chips, TPU_CHIPS_PER_HOST_BOUNDS_ENV)
+    visible = _visible_tpu_chips()
+    if visible:
+        return TpuInfo(accelerator_type, visible, "visible devices")
+    return TpuInfo(accelerator_type, None, None)
+
+
+def validate_tpu_config(num_chips: int, tpu: TpuInfo) -> tuple[bool, str]:
+    """Validate a local run's --num-gpus on a TPU host: the TPU chips vLLM
+    shards the model over.
+
+    The fairness tiers and VRAM checks of validate_gpu_config assume 80GB
+    GPUs, so they do not apply here; vLLM's TPU backend checks the memory fit
+    when it loads the model.
+    """
+    if tpu.chips is not None and num_chips > tpu.chips:
+        return False, (
+            f"Requested {num_chips} TPU chips but only {tpu.chips} "
+            f"available ({tpu.accelerator_type})"
+        )
+    if num_chips not in _VALID_TP_SIZES:
+        return False, (
+            f"TPU chip count {num_chips} not supported for tensor parallel. "
+            f"Valid sizes: {sorted(_VALID_TP_SIZES)}"
+        )
+    of = f" of {tpu.chips}" if tpu.chips is not None else ""
+    return True, (
+        f"Using {num_chips}{of} TPU chip(s) ({tpu.accelerator_type}); "
+        "the GPU fairness tiers do not apply"
+    )
+
+
+def tpu_host() -> Optional[TpuInfo]:
+    """The Cloud TPU a local run serves on: detect_tpu() on a host with no
+    NVIDIA GPU (the rule validate_gpu_config applies), else None. The
+    environment is read first, so a host that names no TPU runs no nvidia-smi
+    here."""
+    tpu = detect_tpu()
+    if tpu is None or get_available_gpus():
+        return None
+    return tpu
+
+
+#: Seconds every server gbench launches has to answer, on any host
+#: (replaces the default).
+SERVER_STARTUP_TIMEOUT_ENV = "GBENCH_SERVER_STARTUP_TIMEOUT"
+#: Multiple of the GPU startup timeout a server on a Cloud TPU host gets: it
+#: compiles an XLA program for every batch shape before it answers, and again
+#: for a multimodal model's image path.
+TPU_STARTUP_TIMEOUT_FACTOR = 3
+#: Upper bound, in seconds, of the Cloud TPU startup timeout.
+TPU_STARTUP_TIMEOUT_CAP_S = 7200
+
+
+def server_startup_timeout(
+    total_params_b: float, is_moe: bool,
+) -> Tuple[int, str]:
+    """Seconds a server gbench launches has to answer, and where the value
+    comes from: GBENCH_SERVER_STARTUP_TIMEOUT when it is set; on a Cloud TPU
+    host (tpu_host) TPU_STARTUP_TIMEOUT_FACTOR times get_server_timeout, at
+    most TPU_STARTUP_TIMEOUT_CAP_S; else get_server_timeout.
+
+    Raises:
+        ValueError: GBENCH_SERVER_STARTUP_TIMEOUT is not a positive whole
+            number of seconds.
+    """
+    raw = (os.environ.get(SERVER_STARTUP_TIMEOUT_ENV) or "").strip()
+    if raw:
+        if not (raw.isascii() and raw.isdigit()) or int(raw) == 0:
+            raise ValueError(
+                f"{SERVER_STARTUP_TIMEOUT_ENV}={raw!r}: expected a positive "
+                "whole number of seconds"
+            )
+        return int(raw), SERVER_STARTUP_TIMEOUT_ENV
+    timeout = get_server_timeout(total_params_b, is_moe)
+    tpu = tpu_host()
+    if tpu is None:
+        return timeout, "model size"
+    return (
+        min(TPU_STARTUP_TIMEOUT_CAP_S, timeout * TPU_STARTUP_TIMEOUT_FACTOR),
+        f"model size, x{TPU_STARTUP_TIMEOUT_FACTOR} on a Cloud TPU host "
+        f"({tpu.accelerator_type})",
+    )
+
+
 def validate_gpu_config(
     num_gpus: int, total_params_b: float,
     gpu_memory_utilization: Optional[float] = None,
 ) -> tuple[bool, str]:
     """Validate GPU configuration for a model.
+
+    On a host with no NVIDIA GPU that names a Cloud TPU
+    (TPU_ACCELERATOR_TYPE, see detect_tpu), ``num_gpus`` is the TPU chip
+    count and validate_tpu_config checks it instead.
 
     Args:
         num_gpus: Number of GPUs requested.
@@ -1201,16 +1378,18 @@ def validate_gpu_config(
     recommended = get_num_gpus(total_params_b)
 
     if available == 0:
+        tpu = detect_tpu()
+        if tpu is not None:
+            return validate_tpu_config(num_gpus, tpu)
         return False, "No NVIDIA GPUs detected"
 
     if num_gpus > available:
         return False, f"Requested {num_gpus} GPUs but only {available} available"
 
-    VALID_TP_SIZES = {1, 2, 4, 8, 16}
-    if num_gpus not in VALID_TP_SIZES:
+    if num_gpus not in _VALID_TP_SIZES:
         return False, (
             f"GPU count {num_gpus} not supported for tensor parallel. "
-            f"Valid sizes: {sorted(VALID_TP_SIZES)}"
+            f"Valid sizes: {sorted(_VALID_TP_SIZES)}"
         )
 
     if num_gpus < recommended:
