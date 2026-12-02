@@ -50,6 +50,8 @@ from .core import (
     ModelFormat,
     registry,
     check_gpu_ready,
+    server_startup_timeout,
+    tpu_host,
     validate_gpu_config,
     weights_fit_advisory,
     get_available_gpus,
@@ -1563,6 +1565,17 @@ def _served_model_id_record(config, args, models) -> Dict[str, Any]:
                                       "served_model_id)"}
 
 
+def _local_tpu_record(config, remote: bool) -> Optional[Dict[str, Any]]:
+    """metadata.json's accelerator for a local run on a Cloud TPU host
+    (tpu_host), whose server runs on TPU chips rather than on selected
+    GPUs. None for a remote run, a run that selected GPUs and a host
+    that is no TPU host, so their metadata does not change."""
+    if remote or getattr(config, "selected_gpus", None):
+        return None
+    tpu = tpu_host()
+    return tpu.record() if tpu is not None else None
+
+
 class ModelSelectionError(ValueError):
     """--models / --served-model-id cannot name a model the run can serve or reach."""
 
@@ -1965,7 +1978,15 @@ def _print_dry_run_plan(config, models, formats, serving_runner, *, perf_planned
         return
     port, source = resolve_server_port()
     port_s = f"{port} ({source})" if port else f"unavailable: {source}"
-    gpus = ", ".join(config.selected_gpus or []) or "(not selected: nvidia-smi unreadable)"
+    tpu = None if config.selected_gpus else tpu_host()
+    if tpu is not None:
+        chips = f", {tpu.chips} chips" if tpu.chips is not None else ""
+        gpus = f"none (Cloud TPU {tpu.accelerator_type}{chips})"
+    else:
+        gpus = (
+            ", ".join(config.selected_gpus or [])
+            or "(not selected: nvidia-smi unreadable)"
+        )
     print(f"  port: {port_s}")
     print(f"  GPUs: {gpus}; tensor-parallel {config.tensor_parallel_size}, data-parallel "
           f"{config.data_parallel_size}")
@@ -2664,6 +2685,16 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
                          + (" (the real run would fail)" if config.dry_run else ""))
             return EXIT_HARNESS_ERROR
         (logger.warning if "Warning" in gpu_msg else logger.info)(gpu_msg)
+        # a malformed GBENCH_SERVER_STARTUP_TIMEOUT fails here, before any
+        # server starts
+        try:
+            server_startup_timeout(
+                first_model.total_params_b, first_model.is_moe,
+            )
+        except ValueError as e:
+            suffix = " (the real run would fail)" if config.dry_run else ""
+            logger.error(f"{e}{suffix}")
+            return EXIT_HARNESS_ERROR
         # GPU selection: --gpus, else idle GPUs; the server runs with CUDA_VISIBLE_DEVICES set to
         # the chosen UUIDs (cuda_visible_devices_env). In a dry run a busy GPU is advisory.
         _chosen, _sel_msg = select_gpus(config.num_gpus, config.gpus)
@@ -2707,6 +2738,11 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
         else:
             logger.info(gpu_msg)
     metadata["selected_gpus"] = config.selected_gpus
+    # A local run on a Cloud TPU host selects no GPU: say which TPU its
+    # server ran on.
+    tpu_record = _local_tpu_record(config, remote=bool(remote))
+    if tpu_record is not None:
+        metadata["accelerator"] = tpu_record
     if remote:
         # gbench started no server: the endpoint's parallelism is not known here (the CLI's
         # defaults would read as a measured TP=1).

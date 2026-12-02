@@ -74,7 +74,9 @@ _ENV_KNOBS = (sorted(base_mod.RUN_SHAPING_GLOBAL_ENV)
               + ["GBENCH_SHARD", "GBENCH_GSM8K_TEMPERATURE", "GBENCH_STRESS_REPS",
                  "GBENCH_STRESS_MAX_QPS", "GBENCH_STRESS_MAX_PROMPTS",
                  "GBENCH_STRESS_MIN_SAMPLES", "GBENCH_STRESS_CLIENT_PROCS", "GBENCH_VLLM_BIN",
-                 "GBENCH_SERVER_PORT", "GBENCH_EVAL_PLUGINS_PATH", "CUDA_VISIBLE_DEVICES"])
+                 "GBENCH_SERVER_PORT", "GBENCH_EVAL_PLUGINS_PATH",
+                 "CUDA_VISIBLE_DEVICES", "TPU_ACCELERATOR_TYPE",
+                 "TPU_CHIPS_PER_HOST_BOUNDS"])
 
 
 @pytest.fixture(autouse=True)
@@ -406,6 +408,52 @@ def test_unreadable_or_partial_gpu_names_pin_nothing(monkeypatch, stdout, code):
     _smi(monkeypatch, stdout, code)
     sc = build_performance_scaffold(Pillar.SERVING, _Config(selected_gpus=["GPU-a", "GPU-z"]))
     assert sc.pinned[ENV]["gpu_models"] is None
+
+
+def _host(monkeypatch, tpu=None, gpus=0):
+    """A host with `gpus` NVIDIA GPUs whose environment names the Cloud TPU
+    `tpu` (None: none)."""
+    from gbench.core import config as cfg
+    monkeypatch.setattr(cfg, "get_available_gpus", lambda: gpus)
+    if tpu is None:
+        monkeypatch.delenv(cfg.TPU_ACCELERATOR_TYPE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(cfg.TPU_ACCELERATOR_TYPE_ENV, tpu)
+
+
+def _serving(**config):
+    return build_performance_scaffold(Pillar.SERVING, _Config(**config))
+
+
+def test_a_tpu_host_pins_its_tpu_generation_once_per_chip(monkeypatch):
+    _host(monkeypatch, tpu="v6e-4")
+    v6e = _serving(num_gpus=2)
+    assert v6e.pinned[ENV]["gpu_models"] == ["TPU v6e", "TPU v6e"]
+    _host(monkeypatch, tpu="v6e-8")  # the same chips on a larger host
+    assert _id(_serving(num_gpus=2)) == _id(v6e)
+    _host(monkeypatch, tpu="v5litepod-8")
+    v5e = _serving(num_gpus=2)
+    assert v5e.pinned[ENV]["gpu_models"] == ["TPU v5litepod", "TPU v5litepod"]
+    assert _id(v5e) != _id(v6e)
+    assert _serving(num_gpus=8).pinned[ENV]["gpu_models"] == (
+        ["TPU v5litepod"] * 8
+    )
+    # a type without an ASCII digit slice size is kept whole
+    _host(monkeypatch, tpu="v6e")
+    assert _serving(num_gpus=1).pinned[ENV]["gpu_models"] == ["TPU v6e"]
+    _host(monkeypatch, tpu="v6e-\u00b2")
+    assert _serving(num_gpus=1).pinned[ENV]["gpu_models"] == ["TPU v6e-\u00b2"]
+
+
+def test_a_gpu_selection_or_a_gpu_host_pins_no_tpu(monkeypatch):
+    _smi(monkeypatch, "GPU-a, NVIDIA H100 80GB HBM3\n")
+    _host(monkeypatch, tpu="v6e-4")
+    assert _serving(selected_gpus=["GPU-a"]).pinned[ENV]["gpu_models"] \
+        == ["NVIDIA H100 80GB HBM3"]
+    _host(monkeypatch, tpu="v6e-4", gpus=1)  # a GPU visible: not a TPU host
+    assert _serving().pinned[ENV]["gpu_models"] is None
+    _host(monkeypatch)  # no TPU named
+    assert _serving().pinned[ENV]["gpu_models"] is None
 
 
 def test_a_remote_run_pins_none_of_the_server_settings(monkeypatch):

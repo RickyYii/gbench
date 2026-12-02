@@ -32,10 +32,11 @@ from ..core.config import (
     BenchmarkConfig,
     cuda_visible_devices_env,
     get_max_model_len,
-    get_server_timeout,
     resolve_server_port,
     serve_args_for,
     serve_settings_record,
+    server_startup_timeout,
+    tpu_host,
 )
 from ..core.models import ModelConfig, ModelFormat
 from ..utils import process_groups
@@ -440,9 +441,11 @@ class ServingBenchmarkRunner:
                       format: Optional[ModelFormat] = None) -> Dict[str, Any]:
         """What a performance result records about the server it measured: for a server gbench
         launched, its port, its bind address and why (host_source), whether it enforces an
-        endpoint key (endpoint_key_enforced; never the key), the GPUs and parallel layout, the
-        operator's serve settings and the vLLM that ran; for a remote endpoint, the endpoint. Both
-        record the served model id and how it was resolved."""
+        endpoint key (endpoint_key_enforced; never the key), the GPUs and
+        parallel layout (on a Cloud TPU host, which selects no GPU, the TPU as
+        accelerator: tpu_host), the operator's serve settings and the vLLM that
+        ran; for a remote endpoint, the endpoint. Both record the served model
+        id and how it was resolved."""
         rec: Dict[str, Any] = {}
         if self.config.remote_endpoint:
             rec["endpoint"] = self.config.remote_endpoint
@@ -461,6 +464,9 @@ class ServingBenchmarkRunner:
                 "serve_settings": serve_settings_record(self.config),
                 "vllm": vllm_engine_record(),
             })
+            tpu = None if rec["gpus"] else tpu_host()
+            if tpu is not None:
+                rec["accelerator"] = tpu.record()
         if model is not None and format is not None:
             served = self._served.get((model.name, getattr(format, "value", str(format))))
             if served:
@@ -481,6 +487,19 @@ class ServingBenchmarkRunner:
             max_wait_seconds: Maximum time to wait before giving up
         """
         if self.config.remote_endpoint:
+            return
+        # A Cloud TPU host has no GPU memory to poll (this wait would sleep
+        # its full timeout): the server's chips are free once its process
+        # group has exited (stop_group waits).
+        tpu = (
+            None if getattr(self.config, "selected_gpus", None)
+            else tpu_host()
+        )
+        if tpu is not None:
+            logger.info(
+                f"Cloud TPU host ({tpu.accelerator_type}): "
+                "no GPU memory to wait for"
+            )
             return
 
         # The GPUs this run's servers use: the ones select_gpus chose (by UUID), else the
@@ -2753,8 +2772,15 @@ class ServingBenchmarkRunner:
             )
             process_groups.track(self.server_process)
 
-            # Load time scales with the model size (torch.compile + CUDA graphs on first run).
-            timeout = get_server_timeout(model.total_params_b, model.is_moe)
+            # Load time scales with the model size (torch.compile + CUDA graphs
+            # on first run; on a Cloud TPU host an XLA compilation per batch
+            # shape): server_startup_timeout.
+            timeout, timeout_source = server_startup_timeout(
+                model.total_params_b, model.is_moe,
+            )
+            logger.info(
+                f"Server startup timeout: {timeout}s ({timeout_source})"
+            )
             status = self._wait_for_server_ready(
                 timeout, expected_model_id=model.get_model_path(format))
             if status is True:

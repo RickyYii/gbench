@@ -17,7 +17,8 @@
 
 * model-agnostic serve settings (--tool-call-parser, --reasoning-parser, --vllm-serve-args) and
   the arguments gbench owns;
-* the server port, GPU selection and parallel layout helpers;
+* the server port, GPU selection, Cloud TPU host detection and parallel layout
+  helpers;
 * served-model matching and endpoint normalization;
 * the shard identity helpers (current_shard, apply_shard_indexed, sample_key,
   finalize_shard_fields), the empty shard, and the trace identity across shards;
@@ -231,6 +232,131 @@ def test_the_parallel_layout_is_validated():
     for n, tp in ((3, None), (2, 4), (6, 4), (8, 3)):
         with pytest.raises(ValueError):
             C.parallel_layout(n, tp)
+
+
+def _tpu_host(
+    monkeypatch, accelerator_type="v6e-4", bounds="2,2,1", gpus=0, visible=0,
+):
+    """A host with `gpus` NVIDIA GPUs and `visible` TPU chip devices whose
+    environment names the Cloud TPU `accelerator_type` with
+    TPU_CHIPS_PER_HOST_BOUNDS `bounds` (None: not set)."""
+    monkeypatch.setattr(C, "get_available_gpus", lambda: gpus)
+    monkeypatch.setattr(C, "_visible_tpu_chips", lambda dev="/dev": visible)
+    monkeypatch.delenv(C.SERVER_STARTUP_TIMEOUT_ENV, raising=False)
+    for name, value in ((C.TPU_ACCELERATOR_TYPE_ENV, accelerator_type),
+                        (C.TPU_CHIPS_PER_HOST_BOUNDS_ENV, bounds)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+_V6E_4 = {"type": "tpu", "accelerator_type": "v6e-4", "chips": 4,
+          "chips_source": "TPU_CHIPS_PER_HOST_BOUNDS"}
+
+
+def test_a_tpu_host_is_named_by_its_environment_and_its_chips_counted(
+    monkeypatch,
+):
+    _tpu_host(monkeypatch, accelerator_type=None, visible=4)
+    assert C.detect_tpu() is None  # chip devices alone name no TPU host
+    _tpu_host(monkeypatch)
+    assert C.detect_tpu().record() == _V6E_4
+    _tpu_host(monkeypatch, bounds="2,4,1")
+    assert C.detect_tpu().chips == 8
+    # no usable bounds: the visible chip devices, else unknown (a container
+    # beside the server)
+    for bounds in (None, "", "2,x,1", "2,\u00b2,1", "0,0,0"):
+        _tpu_host(monkeypatch, bounds=bounds, visible=4)
+        assert C.detect_tpu() == C.TpuInfo(
+            "v6e-4", 4, "visible devices",
+        ), bounds
+        _tpu_host(monkeypatch, bounds=bounds)
+        assert C.detect_tpu() == C.TpuInfo("v6e-4", None, None), bounds
+
+
+def test_the_visible_tpu_chips_are_accel_devices_else_numbered_vfio_groups(
+    tmp_path,
+):
+    assert C._visible_tpu_chips(str(tmp_path)) == 0
+    (tmp_path / "vfio").mkdir()
+    # /dev/vfio/vfio is the container device
+    for name in ("0", "1", "2", "3", "vfio"):
+        (tmp_path / "vfio" / name).touch()
+    assert C._visible_tpu_chips(str(tmp_path)) == 4
+    for name in ("accel0", "accel1", "accelerator"):
+        (tmp_path / name).touch()
+    assert C._visible_tpu_chips(str(tmp_path)) == 2
+
+
+def test_a_tpu_host_validates_num_gpus_as_its_chips_without_the_gpu_tiers(
+    monkeypatch,
+):
+    _tpu_host(monkeypatch, accelerator_type=None)
+    assert C.validate_gpu_config(1, 31.0) == (False, "No NVIDIA GPUs detected")
+    _tpu_host(monkeypatch)
+    assert C.validate_gpu_config(1, 31.0) == (
+        True,
+        "Using 1 of 4 TPU chip(s) (v6e-4); "
+        "the GPU fairness tiers do not apply",
+    )
+    assert C.validate_gpu_config(4, 31.0)[0]
+    assert C.validate_gpu_config(8, 31.0) == (
+        False, "Requested 8 TPU chips but only 4 available (v6e-4)")
+    ok, msg = C.validate_gpu_config(3, 31.0)
+    assert not ok
+    assert "TPU chip count 3 not supported for tensor parallel" in msg
+    _tpu_host(monkeypatch, bounds=None)  # chips unknown: TP sizes still apply
+    assert C.validate_gpu_config(8, 31.0) == (
+        True,
+        "Using 8 TPU chip(s) (v6e-4); the GPU fairness tiers do not apply",
+    )
+    assert not C.validate_gpu_config(6, 31.0)[0]
+    _tpu_host(monkeypatch, gpus=2)  # a GPU host: the GPU checks, as before
+    assert C.validate_gpu_config(1, 7.0) == (
+        True, "Using 1 GPU(s) for 7B model",
+    )
+
+
+def test_only_a_local_run_on_a_tpu_host_records_its_tpu(monkeypatch):
+    _tpu_host(monkeypatch)
+    local = SimpleNamespace(selected_gpus=None)
+    assert cli._local_tpu_record(local, remote=False) == _V6E_4
+    assert cli._local_tpu_record(local, remote=True) is None
+    assert cli._local_tpu_record(
+        SimpleNamespace(selected_gpus=["GPU-0"]), False,
+    ) is None
+    _tpu_host(monkeypatch, gpus=1)
+    assert cli._local_tpu_record(local, remote=False) is None
+    _tpu_host(monkeypatch, accelerator_type=None)
+    assert cli._local_tpu_record(local, remote=False) is None
+
+
+def test_tpu_host_gets_a_longer_startup_timeout_and_any_host_an_override(
+    monkeypatch,
+):
+    gpu_timeout = C.get_server_timeout(12.0, False)
+    _tpu_host(monkeypatch, gpus=1)  # a GPU host: the GPU timeout, as before
+    assert C.tpu_host() is None
+    assert C.server_startup_timeout(12.0, False) == (gpu_timeout, "model size")
+    _tpu_host(monkeypatch)
+    assert C.tpu_host() == C.TpuInfo("v6e-4", 4, "TPU_CHIPS_PER_HOST_BOUNDS")
+    assert C.server_startup_timeout(12.0, False) == (
+        3 * gpu_timeout, "model size, x3 on a Cloud TPU host (v6e-4)")
+    assert (
+        C.server_startup_timeout(500.0, True)[0]
+        == C.TPU_STARTUP_TIMEOUT_CAP_S
+    )
+    monkeypatch.setenv(C.SERVER_STARTUP_TIMEOUT_ENV, "900")
+    assert C.server_startup_timeout(12.0, False) == (
+        900, "GBENCH_SERVER_STARTUP_TIMEOUT",
+    )
+    for raw in ("0", "-5", "1.5", "\u00b2", "soon"):
+        monkeypatch.setenv(C.SERVER_STARTUP_TIMEOUT_ENV, raw)
+        with pytest.raises(
+            ValueError, match="positive whole number of seconds",
+        ):
+            C.server_startup_timeout(12.0, False)
 
 
 # --------------------------------------------------------------------------- #
@@ -570,6 +696,63 @@ def test_the_dry_run_prints_the_server_plan_and_validates_the_gpus(monkeypatch, 
     rc = cli.main(["--models", "org/m", "--num-gpus", "2", "--evals", "gsm8k",
                    "--max-output-tokens", "1024", "--dry-run", "--results-dir", str(tmp_path)])
     assert rc == cli.EXIT_HARNESS_ERROR
+
+
+def test_a_local_run_on_a_tpu_host_checks_its_chips_and_records_its_tpu(
+    monkeypatch, tmp_path, capsys,
+):
+    fakes = _FakeRunners({})
+    _patch_local_run(monkeypatch, fakes)
+    _tpu_host(monkeypatch)  # v6e-4: 4 chips, no NVIDIA GPU
+    monkeypatch.setattr(cli, "validate_gpu_config", C.validate_gpu_config)
+    monkeypatch.setattr(cli, "select_gpus", lambda n, req=None: (
+        [], "nvidia-smi unavailable: GPU selection left to vLLM"))
+    run = [
+        "--models", "org/m", "--input-lengths", "128",
+        "--output-lengths", "64", "--serving-only", "--text-only",
+    ]
+    # more chips than the host has
+    assert cli.main([
+        *run, "--num-gpus", "8", "--results-dir", str(tmp_path / "8"),
+    ]) == cli.EXIT_HARNESS_ERROR
+    assert ("serving", False) not in fakes.calls
+    assert cli.main([*run, "--num-gpus", "2", "--dry-run", "--results-dir",
+                     str(tmp_path / "dry")]) == cli.EXIT_OK
+    assert (
+        "GPUs: none (Cloud TPU v6e-4, 4 chips); tensor-parallel 2"
+        in capsys.readouterr().out
+    )
+    assert cli.main([
+        *run, "--num-gpus", "4", "--results-dir", str(tmp_path / "4"),
+    ]) == cli.EXIT_OK
+    assert ("serving", False) in fakes.calls
+    meta_path = next((tmp_path / "4").rglob("metadata.json"))
+    meta = json.loads(meta_path.read_text())
+    assert meta["selected_gpus"] is None and meta["accelerator"] == _V6E_4
+    assert meta["parallel"] == {
+        "tensor_parallel_size": 4, "data_parallel_size": 1,
+    }
+    # a run that selected GPUs records none, whatever the environment names
+    _patch_local_run(monkeypatch, fakes)
+    assert cli.main([
+        *run, "--num-gpus", "1", "--results-dir", str(tmp_path / "gpu"),
+    ]) == cli.EXIT_OK
+    meta_path = next((tmp_path / "gpu").rglob("metadata.json"))
+    meta = json.loads(meta_path.read_text())
+    assert meta["selected_gpus"] == ["GPU-0"] and "accelerator" not in meta
+
+
+def test_a_malformed_server_startup_timeout_fails_before_any_server_starts(
+    monkeypatch, tmp_path,
+):
+    fakes = _FakeRunners({})
+    _patch_local_run(monkeypatch, fakes)
+    monkeypatch.setenv(C.SERVER_STARTUP_TIMEOUT_ENV, "soon")
+    assert cli.main([
+        "--models", "org/m", "--num-gpus", "1", "--serving-only",
+        "--text-only", "--results-dir", str(tmp_path),
+    ]) == cli.EXIT_HARNESS_ERROR
+    assert not any(c[0] in ("start", "serving") for c in fakes.calls)
 
 
 def test_a_bare_model_name_is_refused_for_a_local_run(monkeypatch, tmp_path):

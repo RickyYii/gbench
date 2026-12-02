@@ -582,7 +582,9 @@ class ServingEnvironment:
     #: The product names of the GPUs the server was given (config.selected_gpus), sorted;
     #: None when no selection was made or nvidia-smi could not name them. The UUIDs are in
     #: metadata.json; they name physical cards, so pinning them would break a series whenever
-    #: the same model ran on another card of the same kind.
+    #: the same model ran on another card of the same kind. On a Cloud TPU
+    #: host, which selects no GPU, the TPU generation once per chip the server
+    #: shards over (``_tpu_models``).
     gpu_models: Optional[Tuple[str, ...]] = None
 
     def to_dict(self) -> Dict[str, JSONValue]:
@@ -1051,8 +1053,9 @@ def build_serving_environment(config: ConfigLike, context: str = "perf") -> Serv
     # Deferred for the same reason the other core imports here are:
     # `.config` builds a LogManager on construction, and this module is
     # read by the changelog gate in CI where nothing may touch disk.
-    from .config import get_max_model_len, serve_args_for
+    from .config import get_max_model_len, serve_args_for, tpu_host
 
+    selected = tuple(getattr(config, "selected_gpus", None) or ())
     return ServingEnvironment(
         gbench_started_server=True,
         endpoint=None,
@@ -1066,7 +1069,10 @@ def build_serving_environment(config: ConfigLike, context: str = "perf") -> Serv
         max_model_len=_served_context(config, context, get_max_model_len),
         serve_args=_applied_serve_args(config, context, serve_args_for),
         engine=_engine_record(),
-        gpu_models=_gpu_models(tuple(getattr(config, "selected_gpus", None) or ())),
+        gpu_models=(
+            _gpu_models(selected) if selected
+            else _tpu_models(config, tpu_host)
+        ),
     )
 
 
@@ -1135,6 +1141,24 @@ def _gpu_models(uuids: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     if not all(u in names for u in uuids):
         return None
     return tuple(sorted(names[u] for u in uuids))
+
+
+def _tpu_models(config: ConfigLike, tpu_host) -> Optional[Tuple[str, ...]]:
+    """What gpu_models pins for a run that selected no GPU: on a Cloud TPU
+    host (tpu_host, from .config), the TPU generation of its slice once per
+    chip the server shards over (``num_gpus``), as a GPU run names each card
+    it was given: ("TPU v6e", "TPU v6e") for two chips of a v6e-4 or a v6e-8
+    host. The slice size is left out, as a GPU run leaves out the cards it
+    was not given. None on any other host, and when the chip count is
+    unknown."""
+    tpu = tpu_host()
+    chips = getattr(config, "num_gpus", None)
+    if tpu is None or not chips:
+        return None
+    family, _, size = tpu.accelerator_type.rpartition("-")
+    if not (family and size.isascii() and size.isdigit()):
+        family = tpu.accelerator_type
+    return (f"TPU {family}",) * int(chips)
 
 
 def _without_environment(
