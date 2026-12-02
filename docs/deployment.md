@@ -1,6 +1,6 @@
 # Deployment modes
 
-How gBench runs today (the CLI) and the deployment modes on the roadmap.
+How gBench runs today (the CLI and Web UI) and the deployment modes on the roadmap.
 
 [Back to the README](../README.md)
 
@@ -45,12 +45,5 @@ spec:
     bucket: gs://gbench-results
 ```
 
-### Web dashboard and Cloud Run deployment: roadmap, not shipped
-> **Not shipped.** This release has no web dashboard, no REST API service, no run launcher and no
-> Cloud Run or terraform deployment. gBench is driven from the CLI, and its results are the files
-> described in [Output directory structure and result schemas](results.md#output-directory-structure-and-result-schemas).
-> A model server that speaks the OpenAI-compatible `/v1` API can still be measured with
-> `--remote-endpoint` (on Cloud Run, only a service that allows unauthenticated calls; see
-> [Remote Endpoint Mode](remote-endpoints.md#remote-endpoint-mode---remote-endpoint)). The plan for bringing back a
-> results viewer and a hosted launcher is
-> [section 8 of the roadmap](evals_roadmap.md#8-web-dashboard-and-hosted-deployment-not-shipped).
+### Web dashboard and Cloud Run deployment
+`gbench-web` ships with the `[web]` optional extra (`pip install -e ".[web]"`) for local loopback use (`gbench-web --results-dir ./results`), and [deploy/Dockerfile](../deploy/Dockerfile) packages it for Cloud Run deployment using either built-in hosted token mode (`GBENCH_WEB_AUTH_TOKEN` + `GBENCH_WEB_ALLOWED_HOSTS`) or an external authentication plugin (`GBENCH_WEB_PLUGIN`). See [gBench Web UI](web-ui.md) and [Deploying on Cloud Run](cloud-run.md).

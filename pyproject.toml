@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gbench"
-version = "0.5.0.post1"
+version = "0.6.0"
 description = "Open model performance and capability benchmarking suite"
 authors = [
     {name = "Luciano Martins", email = "lucianommartins@users.noreply.github.com"},
@@ -37,7 +37,6 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
 ]
 
 # The one binding constraint: gbench's models target pydantic v2, so a fresh resolve must not land
@@ -239,13 +238,20 @@ omnidocbench = [
     "pylatexenc",
     "rapidfuzz",
 ]
+web = [
+    "fastapi",
+    "uvicorn",
+    "starlette",
+    "google-cloud-storage",
+]
 
 [project.scripts]
 gbench = "gbench.cli:main"
+gbench-web = "gbench.web.app:cli_main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["gbench*"]
+include = ["gbench", "gbench.*"]
 
 [tool.setuptools.package-data]
 # The Golden Set is an eval that ships with the tool, so a consumer repo
@@ -281,6 +287,9 @@ gbench = [
     "third_party/_json_repair_vendor/LICENSE",
     "third_party/_scicode_vendor/LICENSE",
     "third_party/_teval_vendor/LICENSE",
+    # Web UI compiled frontend bundle (gbench/web/static).
+    "web/static/*",
+    "web/static/**/*",
 ]
 
 [tool.pytest.ini_options]

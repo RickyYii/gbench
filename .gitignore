@@ -145,6 +145,8 @@ data/.embeddings_cache/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -228,9 +230,17 @@ results/
 **/*.tfstate.lock.info
 **/*.tfvars
 **/*.tfvars.json
+**/tfplan.*
+**/*.tfplan
 
 # Scratch files
 scratch/
+
+# Web UI dependencies and runtime state
+web/node_modules/
+web/.vite/
+**/.gbench_web.sqlite3*
+**/.gbench_web_logs/
 
 # ---------------------------------------------------------------------------
 # LOCAL / CUSTOM EVALUATION EXTENSIONS (IGNORED FROM PUBLIC COMMITS)

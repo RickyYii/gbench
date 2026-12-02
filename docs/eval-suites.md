@@ -242,6 +242,5 @@ that points at its roadmap entry. Two implemented suites are registered but left
 and run only when named: `ui_control_osworld` (needs a `/dev/kvm` nested-virt host, absent on
 accelerator serving boxes) and `swe_lancer` (its harness edits the Docker host's iptables rules while it runs and pulls
 about 1.3 TB of task images); each hard-errors `infra_required` naming the missing prerequisite. See the
-roadmap for each one's status and buildable path. The same document also tracks tooling that is not
-part of this release: the web results dashboard, its run launcher and its hosted deployment
-([section 8](evals_roadmap.md#8-web-dashboard-and-hosted-deployment-not-shipped)).
+roadmap for each one's status and buildable path. For the local web UI and Cloud Run deployment,
+see [gBench Web UI](web-ui.md) and [Deploying on Cloud Run](cloud-run.md).

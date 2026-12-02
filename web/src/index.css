@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #0b0e14;
+  --bg-surface: #111622;
+  --bg-elevated: #181f2e;
+  --bg-inset: #080b10;
+  --border-hairline: #252e40;
+  --border-strong: #344159;
+  --ink-primary: #e6edf5;
+  --ink-secondary: #8e9bb0;
+  --ink-muted: #64748b;
+  --accent: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --emerald: #10b981;
+  --emerald-soft: rgba(16, 185, 129, 0.14);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --rose: #f43f5e;
+  --rose-soft: rgba(244, 63, 94, 0.14);
+  --crimson: #dc2626;
+  --crimson-soft: rgba(220, 38, 38, 0.16);
+  --cli-flag: #38bdf8;
+  --cli-value: #fbbf24;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eff2f7;
+  --bg-inset: #f1f5f9;
+  --border-hairline: #dce2ec;
+  --border-strong: #cbd5e1;
+  --ink-primary: #0f172a;
+  --ink-secondary: #475569;
+  --ink-muted: #64748b;
+  --accent: #0d9488;
+  --accent-hover: #0f766e;
+  --accent-soft: rgba(13, 148, 136, 0.12);
+  --emerald: #059669;
+  --emerald-soft: rgba(5, 150, 105, 0.12);
+  --amber: #d97706;
+  --amber-soft: rgba(217, 119, 6, 0.12);
+  --rose: #e11d48;
+  --rose-soft: rgba(225, 29, 72, 0.12);
+  --crimson: #dc2626;
+  --crimson-soft: rgba(220, 38, 38, 0.12);
+  --cli-flag: #0369a1;
+  --cli-value: #b45309;
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  /* Fluid viewport-aware scale: ~16px at 1280px, ~16.6px at 1440px,
+     ~18.2px at 1920px, capped at 18.5px on QHD/4K; preserves browser zoom. */
+  font-size: clamp(0.9375rem, 0.72rem + 0.35vw, 1.15625rem);
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+/* Promote fixed micro-px utility classes to rem so labels/badges scale
+   proportionally with the fluid root font-size across screen resolutions. */
+.text-\[10px\] {
+  font-size: 0.6875rem;
+  line-height: 1rem;
+}
+
+.text-\[11px\] {
+  font-size: 0.75rem;
+  line-height: 1.0625rem;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono,
+code,
+pre,
+.tabular-nums {
+  font-family: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.num-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision instrument surface helpers */
+.panel-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.panel-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.panel-inset {
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.input-instrument {
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.input-instrument:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.input-instrument::placeholder {
+  color: var(--ink-muted);
+}
+
+/* Native <progress> styling (zero inline styles for strict style-src 'self' CSP) */
+.gbench-progress {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 4px;
+  border: none;
+  border-radius: 9999px;
+  overflow: hidden;
+  background-color: var(--bg-inset);
+}
+
+.gbench-progress::-webkit-progress-bar {
+  background-color: var(--bg-inset);
+  border-radius: 9999px;
+}
+
+.gbench-progress::-webkit-progress-value {
+  background-color: var(--accent);
+  border-radius: 9999px;
+  transition: width 0.2s ease;
+}
+
+.gbench-progress::-moz-progress-bar {
+  background-color: var(--accent);
+  border-radius: 9999px;
+}
+
+.gbench-progress-done::-webkit-progress-value {
+  background-color: var(--emerald);
+}
+
+.gbench-progress-done::-moz-progress-bar {
+  background-color: var(--emerald);
+}
+
+.gbench-progress-error::-webkit-progress-value {
+  background-color: var(--rose);
+}
+
+.gbench-progress-error::-moz-progress-bar {
+  background-color: var(--rose);
+}

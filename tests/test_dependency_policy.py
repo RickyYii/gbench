@@ -110,6 +110,7 @@ _IMPORT_TO_DIST = {
     "pptx": "python-pptx",
     "minisweagent": "mini-swe-agent",
     "google.genai": "google-genai",
+    "google.cloud.storage": "google-cloud-storage",
     "dotenv": "python-dotenv",
 }
 
@@ -177,7 +178,7 @@ def _host_files():
 
 def _third_party_imports():
     """{module: [file:line, ...]} for every absolute import of a non-stdlib, non-gbench module
-    (for `google`, the submodule: google.genai)."""
+    (for `google` / `google.cloud`, the submodule: google.genai, google.cloud.storage)."""
     found = {}
     for rel, path in _host_files():
         tree = _parse(path)
@@ -185,13 +186,20 @@ def _third_party_imports():
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                names = [node.module + ("." + node.names[0].name if node.module == "google"
-                                        else "")]
+                if node.module in ("google", "google.cloud"):
+                    names = [f"{node.module}.{a.name}" for a in node.names]
+                else:
+                    names = [node.module]
             else:
                 continue
             for name in names:
                 parts = name.split(".")
-                top = ".".join(parts[:2]) if parts[0] == "google" else parts[0]
+                if parts[:2] == ["google", "cloud"] and len(parts) >= 3:
+                    top = ".".join(parts[:3])
+                elif parts[0] == "google":
+                    top = ".".join(parts[:2])
+                else:
+                    top = parts[0]
                 if parts[0] in sys.stdlib_module_names or parts[0] in ("gbench", "__future__"):
                     continue
                 found.setdefault(top, []).append(f"{rel}:{node.lineno}")
@@ -199,7 +207,7 @@ def _third_party_imports():
 
 
 def test_every_host_side_import_is_declared_or_explained():
-    declared = _declared("evals", "omnidocbench")
+    declared = _declared("evals", "omnidocbench", "web")
     missing = {}
     for module, where in _third_party_imports().items():
         dist = _norm(_IMPORT_TO_DIST.get(module, module))
@@ -212,7 +220,7 @@ def test_every_host_side_import_is_declared_or_explained():
 
 def test_the_explained_list_has_no_stale_entry():
     imported = _third_party_imports()
-    declared = _declared("evals", "omnidocbench")
+    declared = _declared("evals", "omnidocbench", "web")
     for module, reason in EXPLAINED.items():
         assert reason.strip(), module
         assert module in imported, f"{module} is no longer imported: drop it from EXPLAINED"
