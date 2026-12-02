@@ -1,0 +1,575 @@
+import type { CatalogResponse, HardwareInfo, JobSpec } from '../types/gbench';
+
+export function createDefaultJobSpec(
+  mode: JobSpec['mode'] = 'performance',
+  recommendedGpus: number | null = 1,
+): JobSpec {
+  return {
+    mode,
+    models: ['google/gemma-4-E4B-it'],
+    remote_endpoint: null,
+    tokenizer: null,
+    served_model_id: null,
+    tokenizer_trust_remote_code: false,
+    num_gpus: recommendedGpus ?? 1,
+    tensor_parallel: null,
+    gpus: null,
+    max_model_len: null,
+    gpu_memory_utilization: null,
+    tool_call_parser: null,
+    reasoning_parser: null,
+    vllm_serve_args: null,
+    min_free_gb: null,
+    mm_probe_timeout: null,
+    timeout: null,
+
+    preset: 'default',
+    campaigns: [],
+    text_only: false,
+    multimodal_only: false,
+    serving_only: false,
+    throughput_only: false,
+    personal: false,
+    eval_thinking: false,
+    batch_sizes: null,
+    input_lengths: null,
+    output_lengths: null,
+    num_iterations: null,
+    warmup_iterations: null,
+    max_cv_percent: null,
+    dataset: null,
+    dataset_path: null,
+    stress_test: false,
+    no_stress_test: false,
+    stress_threshold: null,
+    itl_slo_ms: null,
+    stress_reps: null,
+    stress_client_procs: null,
+    stress_max_qps: null,
+    stress_max_prompts: null,
+    stress_min_samples: null,
+    stress_certify: null,
+    stress_certify_budget: null,
+
+    evals: [],
+    evals_only: mode === 'evals',
+    max_output_tokens: mode === 'evals' ? 4096 : null,
+    eval_limit: null,
+    eval_concurrency: null,
+    sandboxes: null,
+    parallel_suites: null,
+    temperature: null,
+    eval_n_shot: null,
+    eval_categories: null,
+    attempt_count: null,
+    suite_timeout: null,
+    eval_max_soft_tokens: null,
+    shard: null,
+    preflight: false,
+    smoke: false,
+
+    golden: false,
+    golden_only: mode === 'golden',
+    golden_tasks: [],
+
+    quality: false,
+    quality_only: mode === 'quality',
+    scenarios: [],
+    gemmaclaw_commit: null,
+
+    tags: [],
+    skip_existing: false,
+    gcs_sync: false,
+    gcs_bucket: null,
+    gcs_prefix: null,
+    compute_profile: null,
+  };
+}
+
+export function slugifyTagValue(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^A-Za-z0-9_.-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'unknown';
+}
+
+export function buildAutoTags(
+  hw: HardwareInfo | undefined,
+  isRemote: boolean,
+  remoteEndpoint: string | null | undefined,
+): string[] {
+  const userSlug = slugifyTagValue(hw?.username ?? 'unknown');
+  const hostSlug = slugifyTagValue(hw?.hostname ?? 'unknown');
+  let targetTag: string;
+  if (isRemote) {
+    let remoteHost = '';
+    if (remoteEndpoint) {
+      try {
+        const parsed = new URL(remoteEndpoint);
+        remoteHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/:/g, '-');
+      } catch {
+        remoteHost = '';
+      }
+    }
+    targetTag = remoteHost
+      ? `target:remote-${slugifyTagValue(remoteHost)}`
+      : 'target:remote';
+  } else {
+    targetTag = `target:${slugifyTagValue(hw?.gpu_model || 'local-gpu')}`;
+  }
+  return [`user:${userSlug}`, `host:${hostSlug}`, targetTag];
+}
+
+export function sanitizeSpecForMode(spec: JobSpec): JobSpec {
+  const isRemote = spec.remote_endpoint !== null && spec.remote_endpoint !== undefined;
+
+  const targetCleaned: JobSpec = isRemote
+    ? {
+        ...spec,
+        num_gpus: null,
+        tensor_parallel: null,
+        gpus: null,
+        max_model_len: null,
+        gpu_memory_utilization: null,
+        tool_call_parser: null,
+        reasoning_parser: null,
+        vllm_serve_args: null,
+        min_free_gb: null,
+        eval_max_soft_tokens: null,
+        throughput_only: false,
+      }
+    : {
+        ...spec,
+        remote_endpoint: null,
+        tokenizer: null,
+        served_model_id: null,
+        tokenizer_trust_remote_code: false,
+        timeout: null,
+        mm_probe_timeout: null,
+        smoke: false,
+        parallel_suites: null,
+      };
+
+  const clearedPerf = {
+    preset: 'default' as const,
+    campaigns: [],
+    text_only: false,
+    multimodal_only: false,
+    serving_only: false,
+    throughput_only: false,
+    personal: false,
+    batch_sizes: null,
+    input_lengths: null,
+    output_lengths: null,
+    num_iterations: null,
+    warmup_iterations: null,
+    max_cv_percent: null,
+    dataset: null,
+    dataset_path: null,
+    stress_test: false,
+    no_stress_test: false,
+    stress_threshold: null,
+    itl_slo_ms: null,
+    stress_reps: null,
+    stress_client_procs: null,
+    stress_max_qps: null,
+    stress_max_prompts: null,
+    stress_min_samples: null,
+    stress_certify: null,
+    stress_certify_budget: null,
+  };
+
+  const clearedEvals = {
+    evals: [],
+    evals_only: false,
+    max_output_tokens: null,
+    eval_limit: null,
+    eval_concurrency: null,
+    sandboxes: null,
+    parallel_suites: null,
+    temperature: null,
+    eval_n_shot: null,
+    eval_categories: null,
+    attempt_count: null,
+    suite_timeout: null,
+    eval_max_soft_tokens: null,
+    shard: null,
+    preflight: false,
+    smoke: false,
+  };
+
+  const clearedGolden = {
+    golden: false,
+    golden_only: false,
+    golden_tasks: [],
+  };
+
+  const clearedQuality = {
+    quality: false,
+    quality_only: false,
+    scenarios: [],
+    gemmaclaw_commit: null,
+  };
+
+  if (targetCleaned.mode === 'performance') {
+    const campaigns = targetCleaned.personal ? [] : targetCleaned.campaigns;
+    const stressTest = targetCleaned.personal ? false : targetCleaned.stress_test;
+    const stressDisabled = targetCleaned.no_stress_test || targetCleaned.personal;
+    return {
+      ...targetCleaned,
+      ...clearedEvals,
+      ...clearedGolden,
+      ...clearedQuality,
+      campaigns,
+      throughput_only: targetCleaned.personal ? false : targetCleaned.throughput_only,
+      input_lengths: campaigns.length > 0 ? null : targetCleaned.input_lengths,
+      output_lengths: campaigns.length > 0 ? null : targetCleaned.output_lengths,
+      stress_test: stressTest,
+      stress_threshold: stressDisabled ? null : targetCleaned.stress_threshold,
+      itl_slo_ms: stressDisabled ? null : targetCleaned.itl_slo_ms,
+      stress_reps: stressDisabled ? null : targetCleaned.stress_reps,
+      stress_certify: stressDisabled ? null : targetCleaned.stress_certify,
+      stress_client_procs: stressTest ? targetCleaned.stress_client_procs : null,
+      stress_max_qps: stressTest ? targetCleaned.stress_max_qps : null,
+      stress_max_prompts: stressTest ? targetCleaned.stress_max_prompts : null,
+      stress_min_samples: stressTest ? targetCleaned.stress_min_samples : null,
+      stress_certify_budget: stressTest ? targetCleaned.stress_certify_budget : null,
+    };
+  }
+
+  if (targetCleaned.mode === 'evals') {
+    const hasShard = Boolean(targetCleaned.shard && targetCleaned.shard.trim());
+    return {
+      ...targetCleaned,
+      ...clearedPerf,
+      ...clearedGolden,
+      ...clearedQuality,
+      evals_only: true,
+      smoke: hasShard ? false : targetCleaned.smoke,
+      parallel_suites:
+        hasShard && (targetCleaned.parallel_suites ?? 1) > 1
+          ? null
+          : targetCleaned.parallel_suites,
+    };
+  }
+
+  if (targetCleaned.mode === 'golden') {
+    return {
+      ...targetCleaned,
+      ...clearedPerf,
+      ...clearedEvals,
+      ...clearedQuality,
+      eval_thinking: false,
+      golden_only: true,
+    };
+  }
+
+  return {
+    ...targetCleaned,
+    ...clearedPerf,
+    ...clearedEvals,
+    ...clearedGolden,
+    quality_only: true,
+  };
+}
+
+export function buildCliTokenGroups(rawSpec: JobSpec): string[][] {
+  const spec = sanitizeSpecForMode(rawSpec);
+  const groups: string[][] = [];
+
+  if (spec.models.length > 0) {
+    groups.push(['--models', ...spec.models]);
+  }
+
+  const isRemoteMode =
+    spec.remote_endpoint !== null && spec.remote_endpoint !== undefined;
+
+  if (isRemoteMode) {
+    const trimmedEndpoint = spec.remote_endpoint?.trim() ?? '';
+    if (trimmedEndpoint) {
+      groups.push([`--remote-endpoint=${trimmedEndpoint}`]);
+    }
+    if (spec.tokenizer) groups.push([`--tokenizer=${spec.tokenizer}`]);
+    if (spec.served_model_id) groups.push([`--served-model-id=${spec.served_model_id}`]);
+    if (spec.tokenizer_trust_remote_code) groups.push(['--tokenizer-trust-remote-code']);
+  } else {
+    if (spec.num_gpus != null) groups.push([`--num-gpus=${spec.num_gpus}`]);
+    if (spec.tensor_parallel != null) {
+      groups.push([`--tensor-parallel=${spec.tensor_parallel}`]);
+    }
+    if (spec.gpus && spec.gpus.length > 0) {
+      groups.push([`--gpus=${spec.gpus.join(',')}`]);
+    }
+    if (spec.max_model_len != null) groups.push([`--max-model-len=${spec.max_model_len}`]);
+    if (spec.gpu_memory_utilization != null) {
+      groups.push([`--gpu-memory-utilization=${spec.gpu_memory_utilization}`]);
+    }
+    if (spec.tool_call_parser) {
+      groups.push([`--tool-call-parser=${spec.tool_call_parser}`]);
+    }
+    if (spec.reasoning_parser) {
+      groups.push([`--reasoning-parser=${spec.reasoning_parser}`]);
+    }
+    if (spec.vllm_serve_args) {
+      groups.push([`--vllm-serve-args=${spec.vllm_serve_args}`]);
+    }
+    if (spec.min_free_gb != null) groups.push([`--min-free-gb=${spec.min_free_gb}`]);
+  }
+
+  if (spec.mm_probe_timeout != null) {
+    groups.push([`--mm-probe-timeout=${spec.mm_probe_timeout}`]);
+  }
+  if (spec.timeout != null) groups.push([`--timeout=${spec.timeout}`]);
+  if (spec.tags.length > 0) groups.push(['--tags', ...spec.tags]);
+  if (spec.skip_existing) groups.push(['--skip-existing']);
+
+  if (spec.mode === 'performance') {
+    groups.push([`--preset=${spec.preset}`]);
+    if (spec.campaigns.length > 0) groups.push(['--campaign', ...spec.campaigns]);
+    if (spec.personal) groups.push(['--personal']);
+    if (spec.text_only) groups.push(['--text-only']);
+    if (spec.multimodal_only) groups.push(['--multimodal-only']);
+    if (spec.serving_only) groups.push(['--serving-only']);
+    if (spec.throughput_only) groups.push(['--throughput-only']);
+    if (spec.eval_thinking) groups.push(['--eval-thinking']);
+    if (spec.batch_sizes && spec.batch_sizes.length > 0) {
+      groups.push(['--batch-sizes', ...spec.batch_sizes.map(String)]);
+    }
+    if (spec.input_lengths && spec.input_lengths.length > 0) {
+      groups.push(['--input-lengths', ...spec.input_lengths.map(String)]);
+    }
+    if (spec.output_lengths && spec.output_lengths.length > 0) {
+      groups.push(['--output-lengths', ...spec.output_lengths.map(String)]);
+    }
+    if (spec.num_iterations != null) {
+      groups.push([`--num-iterations=${spec.num_iterations}`]);
+    }
+    if (spec.warmup_iterations != null) {
+      groups.push([`--warmup-iterations=${spec.warmup_iterations}`]);
+    }
+    if (spec.max_cv_percent != null) {
+      groups.push([`--max-cv-percent=${spec.max_cv_percent}`]);
+    }
+    if (spec.dataset) groups.push([`--dataset=${spec.dataset}`]);
+    if (spec.dataset_path) groups.push([`--dataset-path=${spec.dataset_path}`]);
+    if (spec.stress_test) groups.push(['--stress-test']);
+    if (spec.no_stress_test) groups.push(['--no-stress-test']);
+    if (spec.stress_threshold != null) {
+      groups.push([`--stress-threshold=${spec.stress_threshold}`]);
+    }
+    if (spec.itl_slo_ms != null) groups.push([`--itl-slo-ms=${spec.itl_slo_ms}`]);
+    if (spec.stress_reps != null) groups.push([`--stress-reps=${spec.stress_reps}`]);
+    if (spec.stress_client_procs != null) {
+      groups.push([`--stress-client-procs=${spec.stress_client_procs}`]);
+    }
+    if (spec.stress_max_qps != null) {
+      groups.push([`--stress-max-qps=${spec.stress_max_qps}`]);
+    }
+    if (spec.stress_max_prompts != null) {
+      groups.push([`--stress-max-prompts=${spec.stress_max_prompts}`]);
+    }
+    if (spec.stress_min_samples != null) {
+      groups.push([`--stress-min-samples=${spec.stress_min_samples}`]);
+    }
+    if (spec.stress_certify) groups.push([`--stress-certify=${spec.stress_certify}`]);
+    if (spec.stress_certify_budget != null) {
+      groups.push([`--stress-certify-budget=${spec.stress_certify_budget}`]);
+    }
+  } else if (spec.mode === 'evals') {
+    if (spec.evals.length > 0) groups.push(['--evals', ...spec.evals]);
+    groups.push(['--evals-only']);
+    if (spec.max_output_tokens != null) {
+      groups.push([`--max-output-tokens=${spec.max_output_tokens}`]);
+    }
+    if (spec.eval_limit != null) groups.push([`--eval-limit=${spec.eval_limit}`]);
+    if (spec.eval_concurrency != null) {
+      groups.push([`--eval-concurrency=${spec.eval_concurrency}`]);
+    }
+    if (spec.sandboxes != null) groups.push([`--sandboxes=${spec.sandboxes}`]);
+    if (spec.parallel_suites != null) {
+      groups.push([`--parallel-suites=${spec.parallel_suites}`]);
+    }
+    if (spec.eval_thinking) groups.push(['--eval-thinking']);
+    if (spec.temperature != null) groups.push([`--temperature=${spec.temperature}`]);
+    if (spec.eval_n_shot != null) groups.push([`--eval-n-shot=${spec.eval_n_shot}`]);
+    if (spec.eval_categories) {
+      groups.push([`--eval-categories=${spec.eval_categories}`]);
+    }
+    if (spec.attempt_count != null) {
+      groups.push([`--attempt-count=${spec.attempt_count}`]);
+    }
+    if (spec.suite_timeout != null) {
+      groups.push([`--suite-timeout=${spec.suite_timeout}`]);
+    }
+    if (spec.eval_max_soft_tokens != null) {
+      groups.push([`--eval-max-soft-tokens=${spec.eval_max_soft_tokens}`]);
+    }
+    if (spec.shard) groups.push([`--shard=${spec.shard}`]);
+    if (spec.preflight) groups.push(['--preflight']);
+    if (spec.smoke) groups.push(['--smoke']);
+  } else if (spec.mode === 'golden') {
+    groups.push(['--golden-only']);
+    if (spec.golden_tasks.length > 0) {
+      groups.push(['--golden-tasks', ...spec.golden_tasks]);
+    }
+  } else if (spec.mode === 'quality') {
+    groups.push(['--quality-only']);
+    if (spec.eval_thinking) groups.push(['--eval-thinking']);
+    if (spec.scenarios.length > 0) groups.push(['--scenarios', ...spec.scenarios]);
+    if (spec.gemmaclaw_commit) {
+      groups.push([`--gemmaclaw-commit=${spec.gemmaclaw_commit}`]);
+    }
+  }
+
+  return groups;
+}
+
+export function buildCliTokens(spec: JobSpec): string[] {
+  return buildCliTokenGroups(spec).flat();
+}
+
+export function shellQuoteToken(tok: string): string {
+  if (/^[A-Za-z0-9_./:=,@+-]+$/.test(tok)) return tok;
+  return `'${tok.replace(/'/g, "'\\''")}'`;
+}
+
+export function formatCliTokenForShell(tok: string): string {
+  if (tok.startsWith('--')) {
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx > 2) {
+      const flag = tok.slice(0, eqIdx);
+      const val = tok.slice(eqIdx + 1);
+      return `${flag}=${shellQuoteToken(val)}`;
+    }
+    return tok;
+  }
+  return shellQuoteToken(tok);
+}
+
+export function formatCliCommand(tokensOrGroups: string[] | string[][]): string {
+  if (tokensOrGroups.length === 0) return 'gbench';
+  let groups: string[][];
+  if (Array.isArray(tokensOrGroups[0])) {
+    groups = tokensOrGroups as string[][];
+  } else {
+    groups = [];
+    for (const tok of tokensOrGroups as string[]) {
+      if (tok.startsWith('--') || groups.length === 0) {
+        groups.push([tok]);
+      } else {
+        groups[groups.length - 1].push(tok);
+      }
+    }
+  }
+  if (groups.length === 0) return 'gbench';
+  const lines = [
+    'gbench',
+    ...groups.map((grp) => grp.map(formatCliTokenForShell).join(' ')),
+  ];
+  return lines
+    .map((line, idx) => {
+      const prefix = idx === 0 ? '' : '  ';
+      const suffix = idx < lines.length - 1 ? ' \\' : '';
+      return `${prefix}${line}${suffix}`;
+    })
+    .join('\n');
+}
+
+export function clientSideSpecWarnings(
+  rawSpec: JobSpec,
+  catalog: CatalogResponse | null,
+): string[] {
+  const spec = sanitizeSpecForMode(rawSpec);
+  const issues: string[] = [];
+  const isRemote =
+    spec.remote_endpoint !== null && spec.remote_endpoint !== undefined;
+
+  if (isRemote) {
+    if (!spec.remote_endpoint?.trim()) {
+      issues.push('--remote-endpoint is required in Remote Endpoint mode.');
+    }
+    if (!spec.tokenizer) {
+      issues.push('--tokenizer is required when --remote-endpoint is set.');
+    }
+    if (spec.throughput_only) {
+      issues.push('--throughput-only cannot be used with --remote-endpoint.');
+    }
+    if (spec.eval_max_soft_tokens != null) {
+      issues.push('--eval-max-soft-tokens cannot be used with --remote-endpoint.');
+    }
+  } else {
+    if (spec.models.length === 0) {
+      issues.push('At least one model (--models) is required for local runs.');
+    }
+    if (!spec.num_gpus || spec.num_gpus < 1) {
+      issues.push('--num-gpus is required for local runs.');
+    } else if (
+      spec.tensor_parallel != null &&
+      (spec.num_gpus % spec.tensor_parallel !== 0 ||
+        (spec.tensor_parallel & (spec.tensor_parallel - 1)) !== 0)
+    ) {
+      issues.push('--tensor-parallel must be a power of 2 dividing --num-gpus.');
+    }
+    if (spec.gpus && spec.gpus.length > 0 && spec.num_gpus && spec.gpus.length !== spec.num_gpus) {
+      issues.push(`Selected GPUs (${spec.gpus.length}) must equal --num-gpus (${spec.num_gpus}).`);
+    }
+  }
+
+  if (spec.mode === 'evals') {
+    if (!spec.max_output_tokens || spec.max_output_tokens < 1) {
+      issues.push('--max-output-tokens is required for evaluation runs.');
+    } else if (
+      !isRemote &&
+      spec.max_model_len != null &&
+      spec.max_model_len > 0 &&
+      spec.max_output_tokens > spec.max_model_len - 256
+    ) {
+      issues.push('--max-output-tokens must leave at least 256 tokens within --max-model-len.');
+    }
+
+    if (!isRemote && !spec.tool_call_parser && catalog) {
+      const selected = new Set(spec.evals);
+      const selectedAll = selected.has('all') || selected.size === 0;
+      const needsTools = catalog.suites.some(
+        (s) =>
+          s.tool_calling &&
+          (selectedAll ? !s.named_only : selected.has(s.name)),
+      );
+      if (needsTools) {
+        issues.push(
+          '--tool-call-parser is required locally for tool-calling suites (e.g. gemma4, hermes).',
+        );
+      }
+    }
+
+    if (!isRemote && spec.eval_thinking && !spec.reasoning_parser) {
+      issues.push(
+        "--reasoning-parser is required on local --eval-thinking evals (pass 'none' if unsupported).",
+      );
+    }
+    if ((spec.smoke || (spec.parallel_suites ?? 1) > 1) && !isRemote) {
+      issues.push('--smoke and --parallel-suites require --remote-endpoint.');
+    }
+  }
+
+  if (
+    spec.personal &&
+    (spec.campaigns.length > 0 || spec.stress_test || spec.throughput_only)
+  ) {
+    issues.push(
+      '--personal cannot be combined with --campaign, --stress-test, or --throughput-only.',
+    );
+  }
+
+  if (spec.shard && (spec.smoke || (spec.parallel_suites ?? 1) > 1)) {
+    issues.push('--shard cannot be combined with --smoke or --parallel-suites > 1.');
+  }
+
+  if (!isRemote && spec.mode === 'quality' && !spec.tool_call_parser) {
+    issues.push('--tool-call-parser is required for local GemmaClaw quality runs.');
+  }
+
+  return issues;
+}

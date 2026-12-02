@@ -50,3 +50,19 @@ Several execution-based eval suites read their own opt-in / asset-location varia
 | `GBENCH_SWE_BENCH_LIVE_AGENT_IMAGE`, `GBENCH_MULTI_SWE_BENCH_AGENT_IMAGE` | `swe_bench_live`, `multi_swe_bench` | Names of the locally built SWE-agent-for-eval rollout image (default `gbench-sweagent-for-eval:82422422-rex3`) and MSWE-agent rollout image (default `gbench-mswe-agent:88217624`). |
 | `GBENCH_TAU2_IMAGE` | `tau2`, `tau3` | Local tau2-bench image the suites run in (default `gbench-tau2:b7ea9074`, built with `docker build -t gbench-tau2:b7ea9074 -f docker/tau2.Dockerfile docker/tau2_srt`). Without Docker or the image both suites hard-error with that command. |
 | `GBENCH_GAIA2_IMAGE`, `GBENCH_GAIA2_MODEL_ENDPOINT` | `gaia2` | Pinned Meta ARE orchestrator image + optional model-endpoint override. `gaia2` runs canonical when Docker, the image, and `GEMINI_API_KEY` are provisioned; otherwise it hard-errors `infra_required`. |
+
+## Web UI (`gbench-web`)
+
+Environment variables read by `gbench-web` (see [gBench Web UI](web-ui.md) and [Deploying on Cloud Run](cloud-run.md)):
+
+| Variable | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `GBENCH_GCS_BUCKET` | `str` | None | Default for `--gcs-bucket`: optional private GCS bucket name for redacted run sync and unified run indexing. |
+| `GBENCH_GCS_PREFIX` | `str` | `gbench-runs` | Default for `--gcs-prefix`: object prefix inside `--gcs-bucket`. |
+| `GBENCH_WEB_PLUGIN` | `str` | None | Default for `--plugin` (and `create_app`): optional registered `gbench.web.plugins` entry-point name. |
+| `GBENCH_WEB_AUTH_TOKEN` | `str` | None | Environment-only hosted auth token (at least 32 characters, no whitespace or control characters; never printed to stdout). Combined with `GBENCH_WEB_ALLOWED_HOSTS`, permits non-loopback `--host` binding without a plugin. |
+| `GBENCH_WEB_ALLOWED_HOSTS` | `str` (csv) | None | Default for `--allowed-hosts`: comma-separated allowed `Host` header hostnames, IP literals, or multi-label wildcard suffixes (for example `*.run.app`) for hosted `local_token` mode. Rejects `*`, single-label wildcards (`*.com`, `*.app`), and ports. |
+| `GBENCH_WEB_ALLOWED_ORIGINS` | `str` (csv) | None | Default for `--allowed-origins`: comma-separated allowed `http://` or `https://` CORS/Origin URLs for hosted `local_token` mode. Rejects `*` and origins with paths, queries, or credentials. |
+| `GBENCH_WEB_TLS_ENABLED` | `1` / `true` / `yes` | `false` | Default for `--tls-enabled`: enables `__Host-` `Secure` session cookies and HSTS headers. |
+| `GBENCH_WEB_REMOTE_ONLY` | `1` / `true` / `yes` | `false` (`true` in `deploy/Dockerfile`) | Default for `--remote-only`: disables local vLLM serving, selects `Remote Endpoint` mode in the UI, and rejects local vLLM jobs on `POST /api/jobs`, `POST /api/jobs/{job_id}/clone`, and `POST /api/jobs/preflight` with HTTP `422` unless `--remote-endpoint` is provided (overridable to `false` on GPU hosts with `vllm`). |
+| `PORT` | `int` (`1`-`65535`) | `8765` | Default for `--port`; invalid or out-of-range values fall back to `8765`. |

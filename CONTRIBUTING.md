@@ -45,6 +45,11 @@ Before submitting code changes, verify formatting and type safety:
   ```bash
   mypy gbench/
   ```
+* **Web UI frontend assets (`gbench/web/static/`)**: The compiled SPA bundle under `gbench/web/static/` is committed in git so `pip install "gbench[web] @ git+https://github.com/google-deepmind/gbench"` and editable installs work without Node.js installed. Whenever `web/src/`, `web/` build config, or assets change, rebuild and lint with Node 22 before committing so `gbench/web/static/` stays in sync with `web/src/`:
+  ```bash
+  npm --prefix web run lint && npm --prefix web run build
+  ```
+  Vite is configured with `emptyOutDir: true`, which removes stale hashed `index-*.js` and `index-*.css` files automatically.
 
 ## 3. Running unit tests and capability verification
 

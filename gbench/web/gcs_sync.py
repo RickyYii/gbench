@@ -1,0 +1,803 @@
+# -*- coding: utf-8 -*-
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Private GCS sync with fail-closed redaction and unified run indexing."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from gbench.utils import log_manager as gbench_log_manager
+from gbench.utils import redaction as gbench_redaction
+from gbench.web.db import JobDatabase
+from gbench.web.security import (
+    PathSecurityError,
+    safe_resolve_under,
+    validate_run_id,
+)
+
+_MAX_TRACE_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
+
+
+def _import_gcs_storage():
+    try:
+        from google.cloud import storage  # type: ignore[import-not-found]
+
+        return storage
+    except ImportError:
+        return None
+
+
+def _sanitize_nonfinite(obj: Any) -> Any:
+    """Recursively replace non-finite floats (Inf/-Inf/NaN) with None."""
+    if isinstance(obj, float):
+        return None if (math.isinf(obj) or math.isnan(obj)) else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_nonfinite(v) for v in obj]
+    return obj
+
+
+def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        sanitized = _sanitize_nonfinite(data)
+        return sanitized if isinstance(sanitized, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _extract_commit(
+    meta: Optional[Dict[str, Any]], summary: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    if isinstance(meta, dict):
+        gb = meta.get("gbench")
+        if isinstance(gb, dict) and gb.get("commit"):
+            return str(gb["commit"])
+    if isinstance(summary, dict):
+        for item in summary.get("models") or []:
+            if isinstance(item, dict):
+                gb = item.get("gbench")
+                if isinstance(gb, dict) and gb.get("commit"):
+                    return str(gb["commit"])
+    return None
+
+
+def _dedup_key(
+    run_id: str,
+    host: Optional[str],
+    started_at: Optional[str],
+    commit: Optional[str],
+) -> str:
+    return json.dumps(
+        [run_id, host or "", started_at or "", commit or ""],
+        separators=(",", ":"),
+    )
+
+
+def _strip_traces(obj: Dict[str, Any]) -> Dict[str, Any]:
+    if "sample_traces" not in obj:
+        return obj
+    traces = obj.get("sample_traces")
+    out = {k: v for k, v in obj.items() if k != "sample_traces"}
+    out["sample_traces_count"] = (
+        len(traces) if isinstance(traces, list) else 0
+    )
+    return out
+
+
+def _is_hidden_name(name: str) -> bool:
+    return (
+        name.startswith(".")
+        or name == gbench_log_manager.RUN_LOCK_NAME
+        or name.startswith(".gbench_web.sqlite3")
+    )
+
+
+def _is_sibling_run_dir(dpath: Path) -> bool:
+    return (
+        (dpath / "metadata.json").is_file()
+        or (dpath / "summary.json").is_file()
+        or (dpath / gbench_log_manager.RUN_LOCK_NAME).is_file()
+    )
+
+
+def _matches_eval_payload(
+    data: Dict[str, Any],
+    filename: str,
+    clean_suite: str,
+    model: Optional[str],
+) -> bool:
+    if "eval_name" in data:
+        ev = str(data.get("eval_name") or "").strip().lower()
+        if ev != clean_suite:
+            return False
+    if model:
+        target = model.strip().lower()
+        target_short = target.split("/")[-1]
+        candidates = [
+            str(data.get(k) or "").strip().lower()
+            for k in ("model_name", "model", "model_short", "served_model_id")
+            if data.get(k)
+        ]
+        if candidates:
+            if not any(
+                c == target
+                or c == target_short
+                or c.split("/")[-1] == target_short
+                for c in candidates
+            ):
+                return False
+        else:
+            fname_low = filename.lower()
+            if (
+                f"eval_{clean_suite}_{target_short}_" not in fname_low
+                and f"eval_{clean_suite}_{target_short}." not in fname_low
+            ):
+                return False
+    return True
+
+
+class GcsSyncManager:
+    """Manages fail-closed GCS uploads and unified local+GCS run indexing."""
+
+    def __init__(
+        self,
+        results_dir: Path | str,
+        *,
+        bucket: Optional[str] = None,
+        prefix: str = "gbench-runs",
+        db: Optional[JobDatabase] = None,
+        client_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        self.results_dir = Path(results_dir).resolve()
+        self.bucket = (
+            bucket.strip().removeprefix("gs://").strip("/")
+            if bucket and bucket.strip()
+            else None
+        )
+        self.prefix = (prefix or "gbench-runs").strip("/") or "gbench-runs"
+        self.db = db
+        self._client_factory = client_factory
+
+    def _gcs_available(self) -> bool:
+        return (
+            self._client_factory is not None
+            or _import_gcs_storage() is not None
+        )
+
+    def _get_client(self) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory()
+        storage = _import_gcs_storage()
+        if storage is None:
+            return None
+        return storage.Client()
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "configured": bool(self.bucket),
+            "available": self._gcs_available(),
+            "bucket": self.bucket,
+            "prefix": self.prefix,
+        }
+
+    def sync_run(
+        self,
+        run_dir: Path | str,
+        *,
+        run_id: Optional[str] = None,
+        bucket: Optional[str] = None,
+        prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run lock check -> fail-closed redact_tree() -> upload to GCS."""
+        target_dir = Path(run_dir).resolve()
+        if not target_dir.is_dir():
+            return {
+                "status": "error",
+                "error": f"run directory not found: {target_dir}",
+                "uploaded_files": 0,
+            }
+
+        in_use = gbench_log_manager.run_dir_in_use(target_dir)
+        if in_use:
+            return {
+                "status": "in_use",
+                "reason": in_use,
+                "uploaded_files": 0,
+            }
+
+        eff_bucket = (
+            bucket.strip().removeprefix("gs://").strip("/")
+            if bucket and bucket.strip()
+            else self.bucket
+        )
+        eff_prefix = (
+            (prefix or self.prefix).strip("/") or "gbench-runs"
+        )
+        if not eff_bucket or not self._gcs_available():
+            return {
+                "status": "skipped",
+                "configured": bool(eff_bucket),
+                "available": self._gcs_available(),
+                "uploaded_files": 0,
+            }
+
+        # Fail-closed redaction gate before touching GCS
+        try:
+            report = gbench_redaction.redact_tree(target_dir)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "redaction_failed",
+                "error": gbench_redaction.redact_text(str(exc)),
+                "unwritable": [],
+                "uploaded_files": 0,
+            }
+        unwritable = list((report or {}).get("unwritable") or [])
+        if unwritable:
+            return {
+                "status": "redaction_failed",
+                "error": "unwritable files could not be redacted",
+                "unwritable": unwritable,
+                "uploaded_files": 0,
+            }
+
+        eff_run_id = validate_run_id(run_id or target_dir.name)
+        base_obj_prefix = f"{eff_prefix}/{eff_run_id}"
+
+        client = self._get_client()
+        if client is None:
+            return {
+                "status": "skipped",
+                "configured": True,
+                "available": False,
+                "uploaded_files": 0,
+            }
+
+        bucket_obj = client.bucket(eff_bucket)
+        uploaded = 0
+        is_root_run = target_dir == self.results_dir
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                target_dir, followlinks=False
+            ):
+                cur_dir = Path(dirpath)
+                pruned_dirs: List[str] = []
+                for dname in sorted(dirnames):
+                    if _is_hidden_name(dname):
+                        continue
+                    dpath = cur_dir / dname
+                    if dpath.is_symlink():
+                        continue
+                    if is_root_run and _is_sibling_run_dir(dpath):
+                        continue
+                    pruned_dirs.append(dname)
+                dirnames[:] = pruned_dirs
+
+                for fname in sorted(filenames):
+                    if _is_hidden_name(fname):
+                        continue
+                    fpath = cur_dir / fname
+                    if fpath.is_symlink() or not fpath.is_file():
+                        continue
+                    rel = fpath.relative_to(target_dir).as_posix()
+                    blob_name = f"{base_obj_prefix}/{rel}"
+                    bucket_obj.blob(blob_name).upload_from_filename(
+                        str(fpath)
+                    )
+                    uploaded += 1
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "error",
+                "error": gbench_redaction.redact_text(str(exc)),
+                "uploaded_files": uploaded,
+            }
+
+        gcs_uri = f"gs://{eff_bucket}/{base_obj_prefix}/"
+        if self.db is not None:
+            meta = _read_json_safe(target_dir / "metadata.json")
+            summary = _read_json_safe(target_dir / "summary.json")
+            host = (meta or {}).get("host")
+            started_at = (meta or {}).get("timestamp") or (summary or {}).get(
+                "timestamp"
+            )
+            commit = _extract_commit(meta, summary)
+            self.db.upsert_run_index(
+                {
+                    "run_id": eff_run_id,
+                    "dedup_key": _dedup_key(
+                        eff_run_id, host, started_at, commit
+                    ),
+                    "source": "synced",
+                    "local_path": str(target_dir),
+                    "gcs_prefix": base_obj_prefix,
+                    "host": host,
+                    "started_at": started_at,
+                    "gbench_commit": commit,
+                    "models": (meta or {}).get("models") or [],
+                    "tags": (meta or {}).get("tags") or [],
+                    "benchmark_mode": (meta or {}).get("benchmark_mode"),
+                    "summary": summary,
+                }
+            )
+        return {
+            "status": "synced",
+            "run_id": eff_run_id,
+            "gcs_uri": gcs_uri,
+            "uploaded_files": uploaded,
+            "redacted_files": len((report or {}).get("redacted") or []),
+        }
+
+    def _discover_local_run_dirs(self) -> List[Path]:
+        if not self.results_dir.is_dir():
+            return []
+        found: List[Path] = []
+
+        def _is_run_dir(p: Path) -> bool:
+            return (
+                (p / "metadata.json").is_file()
+                or (p / "summary.json").is_file()
+                or any(p.glob("eval_*.json"))
+            )
+
+        if _is_run_dir(self.results_dir):
+            found.append(self.results_dir)
+        for child in sorted(self.results_dir.iterdir()):
+            if (
+                child.is_dir()
+                and not child.is_symlink()
+                and not _is_hidden_name(child.name)
+            ):
+                if _is_run_dir(child):
+                    found.append(child)
+        return found
+
+    def _scan_local_runs(self) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        for run_dir in self._discover_local_run_dirs():
+            run_id = run_dir.name
+            meta = _read_json_safe(run_dir / "metadata.json")
+            summary = _read_json_safe(run_dir / "summary.json")
+            host = (meta or {}).get("host")
+            started_at = (meta or {}).get("timestamp") or (summary or {}).get(
+                "timestamp"
+            )
+            commit = _extract_commit(meta, summary)
+            entries.append(
+                {
+                    "run_id": run_id,
+                    "dedup_key": _dedup_key(run_id, host, started_at, commit),
+                    "source": "local",
+                    "local_path": str(run_dir),
+                    "gcs_prefix": None,
+                    "host": host,
+                    "started_at": started_at or run_id,
+                    "gbench_commit": commit,
+                    "models": (meta or {}).get("models") or [],
+                    "tags": (meta or {}).get("tags") or [],
+                    "benchmark_mode": (meta or {}).get("benchmark_mode"),
+                    "summary": summary,
+                    "metadata": meta,
+                }
+            )
+        return entries
+
+    def _scan_gcs_runs(self) -> List[Dict[str, Any]]:
+        if not self.bucket or not self._gcs_available():
+            return []
+        client = self._get_client()
+        if client is None:
+            return []
+        prefix = f"{self.prefix}/"
+        try:
+            blobs = list(client.list_blobs(self.bucket, prefix=prefix))
+        except Exception:  # noqa: BLE001
+            return []
+
+        by_run: Dict[str, Dict[str, Any]] = {}
+        for blob in blobs:
+            rel = (
+                blob.name[len(prefix) :]
+                if blob.name.startswith(prefix)
+                else blob.name
+            )
+            parts = rel.split("/", 1)
+            if len(parts) < 2:
+                continue
+            run_id, sub_path = parts[0], parts[1]
+            try:
+                validate_run_id(run_id)
+            except PathSecurityError:
+                continue
+            rec = by_run.setdefault(
+                run_id,
+                {
+                    "run_id": run_id,
+                    "gcs_prefix": f"{self.prefix}/{run_id}",
+                    "blobs": {},
+                },
+            )
+            if sub_path in ("metadata.json", "summary.json"):
+                rec["blobs"][sub_path] = blob
+
+        entries: List[Dict[str, Any]] = []
+        for run_id, rec in by_run.items():
+            meta = None
+            summary = None
+            if "metadata.json" in rec["blobs"]:
+                try:
+                    meta = _sanitize_nonfinite(
+                        json.loads(
+                            rec["blobs"]["metadata.json"].download_as_text()
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    meta = None
+            if "summary.json" in rec["blobs"]:
+                try:
+                    summary = _sanitize_nonfinite(
+                        json.loads(
+                            rec["blobs"]["summary.json"].download_as_text()
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    summary = None
+            host = (meta or {}).get("host") if isinstance(meta, dict) else None
+            started_at = (
+                (meta or {}).get("timestamp")
+                if isinstance(meta, dict)
+                else None
+            ) or (
+                (summary or {}).get("timestamp")
+                if isinstance(summary, dict)
+                else None
+            )
+            commit = _extract_commit(meta, summary)
+            entries.append(
+                {
+                    "run_id": run_id,
+                    "dedup_key": _dedup_key(run_id, host, started_at, commit),
+                    "source": "gcs",
+                    "local_path": None,
+                    "gcs_prefix": rec["gcs_prefix"],
+                    "host": host,
+                    "started_at": started_at or run_id,
+                    "gbench_commit": commit,
+                    "models": (meta or {}).get("models") or []
+                    if isinstance(meta, dict)
+                    else [],
+                    "tags": (meta or {}).get("tags") or []
+                    if isinstance(meta, dict)
+                    else [],
+                    "benchmark_mode": (meta or {}).get("benchmark_mode")
+                    if isinstance(meta, dict)
+                    else None,
+                    "summary": summary,
+                    "metadata": meta,
+                }
+            )
+        return entries
+
+    def list_runs(self) -> List[Dict[str, Any]]:
+        """Return deduplicated local + GCS run records."""
+        local_entries = self._scan_local_runs()
+        gcs_entries = self._scan_gcs_runs()
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        by_run_id: Dict[str, List[str]] = {}
+
+        for entry in local_entries:
+            key = entry["dedup_key"]
+            merged[key] = entry
+            by_run_id.setdefault(entry["run_id"], []).append(key)
+
+        for entry in gcs_entries:
+            key = entry["dedup_key"]
+            match_key: Optional[str] = key if key in merged else None
+            if match_key is None:
+                for cand_key in by_run_id.get(entry["run_id"], []):
+                    cand = merged.get(cand_key)
+                    if cand is None:
+                        continue
+                    host_conflict = bool(
+                        cand.get("host")
+                        and entry.get("host")
+                        and cand["host"] != entry["host"]
+                    )
+                    commit_conflict = bool(
+                        cand.get("gbench_commit")
+                        and entry.get("gbench_commit")
+                        and cand["gbench_commit"] != entry["gbench_commit"]
+                    )
+                    if not host_conflict and not commit_conflict:
+                        match_key = cand_key
+                        break
+            if match_key and match_key in merged:
+                existing = merged[match_key]
+                existing["source"] = "synced"
+                existing["gcs_prefix"] = entry["gcs_prefix"]
+                if not existing.get("summary") and entry.get("summary"):
+                    existing["summary"] = entry["summary"]
+                if not existing.get("metadata") and entry.get("metadata"):
+                    existing["metadata"] = entry["metadata"]
+            else:
+                merged[key] = entry
+                by_run_id.setdefault(entry["run_id"], []).append(key)
+
+        result = sorted(
+            merged.values(),
+            key=lambda r: (str(r.get("started_at") or ""), r["run_id"]),
+            reverse=True,
+        )
+        if self.db is not None:
+            for item in result:
+                self.db.upsert_run_index(item)
+        return result
+
+    def _find_run_entry(self, run_id: str) -> Optional[Dict[str, Any]]:
+        clean_id = validate_run_id(run_id)
+        for item in self.list_runs():
+            if item["run_id"] == clean_id:
+                return item
+        return None
+
+    def get_run_detail(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """Load full run metadata, results (traces stripped), and files."""
+        entry = self._find_run_entry(run_id)
+        if entry is None:
+            return None
+
+        results: List[Dict[str, Any]] = []
+        files: List[str] = []
+        local_path = entry.get("local_path")
+        if local_path and Path(local_path).is_dir():
+            rdir = Path(local_path).resolve()
+            is_root_run = rdir == self.results_dir
+            for dirpath, dirnames, filenames in os.walk(
+                rdir, followlinks=False
+            ):
+                cur_dir = Path(dirpath)
+                dirnames[:] = [
+                    dname
+                    for dname in sorted(dirnames)
+                    if not _is_hidden_name(dname)
+                    and not (cur_dir / dname).is_symlink()
+                    and not (
+                        is_root_run and _is_sibling_run_dir(cur_dir / dname)
+                    )
+                ]
+                for fname in sorted(filenames):
+                    if _is_hidden_name(fname):
+                        continue
+                    p = cur_dir / fname
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    rel = p.relative_to(rdir).as_posix()
+                    files.append(rel)
+                    if p.suffix == ".json" and p.name not in (
+                        "metadata.json",
+                        "summary.json",
+                    ):
+                        data = _read_json_safe(p)
+                        if data is not None:
+                            results.append(_strip_traces(data))
+        elif entry.get("gcs_prefix") and self.bucket and self._gcs_available():
+            client = self._get_client()
+            if client is not None:
+                prefix = f"{entry['gcs_prefix']}/"
+                for blob in client.list_blobs(self.bucket, prefix=prefix):
+                    rel = blob.name[len(prefix) :]
+                    if any(
+                        _is_hidden_name(part)
+                        for part in PurePosixPath(rel).parts
+                    ):
+                        continue
+                    files.append(rel)
+
+        return {
+            **entry,
+            "files": files,
+            "results": results,
+        }
+
+    def get_run_traces(
+        self,
+        run_id: str,
+        suite: str,
+        *,
+        model: Optional[str] = None,
+        offset: int = 0,
+        limit: int = 50,
+        max_bytes: int = _MAX_TRACE_FILE_BYTES,
+    ) -> Dict[str, Any]:
+        """Lazy-load paginated sample_traces for a suite with size guard."""
+        clean_id = validate_run_id(run_id)
+        clean_suite = validate_run_id(suite).lower()
+        entry = self._find_run_entry(clean_id)
+        if entry is None:
+            raise FileNotFoundError(f"run {clean_id!r} not found")
+
+        payload: Optional[Dict[str, Any]] = None
+        local_path = entry.get("local_path")
+        if local_path and Path(local_path).is_dir():
+            rdir = Path(local_path)
+            matches = sorted(rdir.glob(f"eval_{clean_suite}_*.json"))
+            for target in matches:
+                if target.is_symlink() or not target.is_file():
+                    continue
+                if target.stat().st_size > max_bytes:
+                    raise ValueError(
+                        f"trace file {target.name} exceeds {max_bytes} bytes"
+                    )
+                data = _read_json_safe(target)
+                if data is None:
+                    continue
+                if _matches_eval_payload(
+                    data, target.name, clean_suite, model
+                ):
+                    payload = data
+                    break
+
+        if (
+            payload is None
+            and entry.get("gcs_prefix")
+            and self.bucket
+            and self._gcs_available()
+        ):
+            client = self._get_client()
+            if client is not None:
+                prefix = f"{entry['gcs_prefix']}/eval_{clean_suite}_"
+                blobs = sorted(
+                    client.list_blobs(self.bucket, prefix=prefix),
+                    key=lambda b: b.name,
+                )
+                for blob in blobs:
+                    if not blob.name.endswith(".json"):
+                        continue
+                    blob_size = getattr(blob, "size", None)
+                    if (
+                        isinstance(blob_size, int)
+                        and blob_size > max_bytes
+                    ):
+                        raise ValueError(
+                            f"trace blob {blob.name} exceeds {max_bytes}"
+                        )
+                    raw = blob.download_as_bytes()
+                    if len(raw) > max_bytes:
+                        raise ValueError(
+                            f"trace blob {blob.name} exceeds {max_bytes}"
+                        )
+                    try:
+                        data = _sanitize_nonfinite(
+                            json.loads(raw.decode("utf-8"))
+                        )
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    fname = PurePosixPath(blob.name).name
+                    if _matches_eval_payload(
+                        data, fname, clean_suite, model
+                    ):
+                        payload = data
+                        break
+
+        if payload is None:
+            raise FileNotFoundError(
+                f"no eval result for suite {clean_suite!r} in run {clean_id!r}"
+            )
+
+        traces = payload.get("sample_traces")
+        if not isinstance(traces, list):
+            traces = []
+        sliced = traces[max(0, offset) : max(0, offset) + max(1, limit)]
+        safe_traces = gbench_redaction.redact_secrets(sliced)
+        return {
+            "run_id": clean_id,
+            "suite": clean_suite,
+            "total": len(traces),
+            "offset": max(0, offset),
+            "limit": max(1, limit),
+            "traces": safe_traces,
+        }
+
+    def resolve_download_file(self, run_id: str, rel_path: str) -> Path:
+        """Resolve an artifact file strictly inside a local run directory."""
+        clean_id = validate_run_id(run_id)
+        entry = self._find_run_entry(clean_id)
+        if entry is None or not entry.get("local_path"):
+            raise FileNotFoundError(f"local run {clean_id!r} not found")
+        run_dir = Path(entry["local_path"]).resolve()
+        target = safe_resolve_under(run_dir, rel_path)
+        rel = target.relative_to(run_dir)
+        if any(_is_hidden_name(part) for part in rel.parts):
+            raise PathSecurityError(
+                f"access to hidden/internal file {rel_path!r} is blocked"
+            )
+        if run_dir == self.results_dir and len(rel.parts) > 1:
+            sub_dir = run_dir / rel.parts[0]
+            if sub_dir.is_dir() and _is_sibling_run_dir(sub_dir):
+                raise PathSecurityError(
+                    f"access to sibling run file {rel_path!r} is blocked"
+                )
+        if not target.is_file():
+            raise FileNotFoundError(f"file {rel_path!r} not found")
+        return target
+
+    def compare_runs(self, run_ids: List[str]) -> Dict[str, Any]:
+        """Compare multiple runs, surfacing scaffold and run_shape diffs."""
+        details: List[Dict[str, Any]] = []
+        for rid in run_ids:
+            detail = self.get_run_detail(rid)
+            if detail is not None:
+                details.append(detail)
+
+        commits = {
+            d.get("gbench_commit") for d in details if d.get("gbench_commit")
+        }
+        scaffolds: set[str] = set()
+        shapes: List[Tuple[str, Dict[str, Any]]] = []
+        for d in details:
+            meta = d.get("metadata") or {}
+            for cond in meta.get("conditions") or []:
+                if not isinstance(cond, dict):
+                    continue
+                if cond.get("scaffold_id"):
+                    scaffolds.add(str(cond["scaffold_id"]))
+                scaf = cond.get("scaffold")
+                if isinstance(scaf, dict) and scaf.get("scaffold_id"):
+                    scaffolds.add(str(scaf["scaffold_id"]))
+            summary = d.get("summary") or {}
+            for m in summary.get("models") or []:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("scaffold_id"):
+                    scaffolds.add(str(m["scaffold_id"]))
+                if isinstance(m.get("run_shape"), dict):
+                    shapes.append((d["run_id"], m["run_shape"]))
+
+        divergences: List[str] = []
+        if len(commits) > 1:
+            divergences.append("gbench_commit")
+        if len(scaffolds) > 1:
+            divergences.append("scaffold_id")
+        if len(shapes) > 1:
+            base_shape = shapes[0][1]
+            for _, other in shapes[1:]:
+                for key in set(base_shape) | set(other):
+                    if base_shape.get(key) != other.get(key):
+                        if key not in divergences:
+                            divergences.append(key)
+
+        comparable = (
+            len(details) >= 2
+            and len(scaffolds) == 1
+            and len(divergences) == 0
+        )
+        return {
+            "runs": details,
+            "comparable": comparable,
+            "scaffold_ids": sorted(scaffolds),
+            "divergences": sorted(divergences),
+        }
