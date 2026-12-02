@@ -73,6 +73,17 @@ model's image path. Its startup timeout is therefore 3 times the one below, at m
 a server stops, gBench does not wait for GPU memory as it does on a GPU host; the chips are free
 once the server's processes have exited.
 
+### vLLM platform plugins
+
+On every local run, results record any platform plugins registered with vLLM (out-of-tree backends
+in vLLM's `vllm.platform_plugins` entry-point group): `server.vllm.platform_plugins` (and
+`run_fingerprint.vllm.platform_plugins`) lists each registered plugin (`name`, `package`,
+`version`), whether or not vLLM activated it on the host, and is empty when none is registered;
+when non-empty, the scaffold pins each plugin as a `"<package> <version>"` string under
+`serving_environment.engine.platform_plugins`, so a plugin build and an in-tree build never share a
+`scaffold_id`. Plugin metadata is read from gBench's own interpreter, which a `GBENCH_VLLM_BIN`
+override may not use (`cli_source` says so).
+
 ### Server startup timeout
 Server startup timeouts scale dynamically with model size and MoE complexity to account for parallel weight loading and CUDA graph compilation:
 

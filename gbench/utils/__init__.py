@@ -20,6 +20,7 @@ from gbench.utils.dependency_checks import (
     safe_get_tokenizer,
     vllm_cli,
     vllm_engine_record,
+    vllm_platform_plugins,
 )
 from gbench.utils.endpoint import (
     EndpointError,
@@ -37,6 +38,7 @@ __all__ = [
     "safe_get_tokenizer",
     "vllm_cli",
     "vllm_engine_record",
+    "vllm_platform_plugins",
     "verify_endpoint_functional",
     "probe_multimodal",
     "probe_multimodal_support",

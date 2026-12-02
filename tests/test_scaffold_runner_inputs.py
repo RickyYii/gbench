@@ -364,10 +364,18 @@ def test_data_parallel_replicas_move_the_id():
 def test_the_engine_is_pinned(monkeypatch):
     from gbench.utils import dependency_checks as dc
 
-    def record(version, override=None):
-        return lambda: {"cli": override or [sys.executable, "-m", "vllm.entrypoints.cli.main"],
-                        "cli_source": dc.VLLM_BIN_ENV if override else "gbench's interpreter",
-                        "package_version": version, "package_path": "/somewhere/vllm"}
+    def record(version, override=None, plugins=()):
+        return lambda: {
+            "cli": override or [
+                sys.executable, "-m", "vllm.entrypoints.cli.main"
+            ],
+            "cli_source": (
+                dc.VLLM_BIN_ENV if override else "gbench's interpreter"
+            ),
+            "package_version": version,
+            "package_path": "/somewhere/vllm",
+            "platform_plugins": list(plugins),
+        }
 
     monkeypatch.setattr(dc, "vllm_engine_record", record("0.1.0"))
     a = build_performance_scaffold(Pillar.SERVING, _Config())
@@ -378,6 +386,37 @@ def test_the_engine_is_pinned(monkeypatch):
     c = build_performance_scaffold(Pillar.SERVING, _Config())
     assert len({_id(a), _id(b), _id(c)}) == 3
     assert "/somewhere" not in json.dumps(c.pinned)
+    # The same vllm version with a registered platform plugin (an out-of-tree
+    # backend) is pinned as another engine.
+    plugin = {
+        "name": "example",
+        "package": "vllm-example-platform",
+        "version": "0.0.0",
+    }
+    monkeypatch.setattr(
+        dc, "vllm_engine_record", record("0.2.0", plugins=[plugin])
+    )
+    d = build_performance_scaffold(Pillar.SERVING, _Config())
+    assert d.pinned[ENV]["engine"] == {
+        "vllm_version": "0.2.0",
+        "cli_override": None,
+        "platform_plugins": ["vllm-example-platform 0.0.0"],
+    }
+    assert _id(d) != _id(b)
+    # Missing package/version metadata fall back to entry-point name and '?'.
+    fallback = [
+        {"name": "alpha", "package": None, "version": None},
+        {"name": "beta", "package": "vllm-beta", "version": None},
+    ]
+    monkeypatch.setattr(
+        dc, "vllm_engine_record", record("0.2.0", plugins=fallback)
+    )
+    e = build_performance_scaffold(Pillar.SERVING, _Config())
+    assert e.pinned[ENV]["engine"]["platform_plugins"] == [
+        "alpha ?",
+        "vllm-beta ?",
+    ]
+    assert _id(e) != _id(d)
 
 
 def _smi(monkeypatch, stdout, returncode=0):

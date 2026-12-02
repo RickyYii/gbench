@@ -67,11 +67,60 @@ def vllm_cli() -> List[str]:
     return [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 
 
+#: vLLM's entry-point group for out-of-tree hardware platforms (its plugin
+#: system). A package that registers one replaces the platform vLLM would pick
+#: itself when its plugin activates on the host; a registered plugin that does
+#: not activate changes nothing.
+VLLM_PLATFORM_PLUGIN_GROUP = "vllm.platform_plugins"
+
+
+def vllm_platform_plugins() -> List[Dict[str, Optional[str]]]:
+    """Platform plugins registered with the vllm package gbench's interpreter
+    imports, from package metadata (nothing is imported).
+
+    Returns ``[{"name": entry-point name, "package": distribution name,
+    "version": distribution version}]``, sorted by name, package, and
+    version; ``[]`` when none is registered (the in-tree platforms: CUDA,
+    ROCm, and the built-in TPU platform of a ``vllm-tpu`` build).
+    """
+    try:
+        points = importlib.metadata.entry_points(
+            group=VLLM_PLATFORM_PLUGIN_GROUP
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    out: List[Dict[str, Optional[str]]] = []
+    for point in points:
+        package: Optional[str] = None
+        version: Optional[str] = None
+        try:
+            # A distribution with unreadable metadata is listed by name only.
+            dist = getattr(point, "dist", None)
+            if dist is not None:
+                package, version = dist.metadata.get("Name"), dist.version
+        except Exception:  # noqa: BLE001
+            pass
+        out.append(
+            {"name": point.name, "package": package, "version": version}
+        )
+    return sorted(
+        out,
+        key=lambda p: (
+            p["name"] or "",
+            p["package"] or "",
+            p["version"] or "",
+        ),
+    )
+
+
 def vllm_engine_record() -> Dict[str, Any]:
-    """What the performance results record about the vLLM that ran: the CLI prefix
-    (vllm_cli()), where it came from, and the version and location of the vllm package gbench's
-    interpreter imports (None when it has none). With GBENCH_VLLM_BIN the version is that of the
-    interpreter's package, which the override may not use; ``cli_source`` says so."""
+    """What the performance results record about the vLLM that ran: the CLI
+    prefix (vllm_cli()), where it came from, the version and location of the
+    vllm package gbench's interpreter imports (None when it has none), and the
+    platform plugins registered with it (vllm_platform_plugins: each registered
+    out-of-tree backend, whether or not vLLM activated it on this host; [] when
+    none is registered). With GBENCH_VLLM_BIN the version and plugins are the
+    interpreter's, which the override may not use; ``cli_source`` says so."""
     try:
         version: Optional[str] = importlib.metadata.version("vllm")
     except importlib.metadata.PackageNotFoundError:
@@ -89,6 +138,7 @@ def vllm_engine_record() -> Dict[str, Any]:
         "cli_source": VLLM_BIN_ENV if override else "gbench's interpreter",
         "package_version": version,
         "package_path": path,
+        "platform_plugins": vllm_platform_plugins(),
     }
 
 

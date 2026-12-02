@@ -664,6 +664,91 @@ def test_offline_throughput_runs_on_one_replica_of_the_selected_gpus(monkeypatch
     assert fp["data_parallel_size"] == 1 and fp["run_data_parallel_size"] == 2
 
 
+def test_the_engine_record_names_vllms_platform_plugins(monkeypatch):
+    from gbench.utils import dependency_checks as dc
+    from gbench.utils import vllm_platform_plugins
+
+    assert vllm_platform_plugins is dc.vllm_platform_plugins
+
+    class _Dist:
+        def __init__(self, metadata, version):
+            self.metadata = metadata
+            self.version = version
+
+    class _BrokenDist:
+        @property
+        def metadata(self):
+            raise OSError("unreadable metadata")
+
+        version = "1.0.0"
+
+    class _Point:
+        def __init__(self, name, dist):
+            self.name = name
+            self.dist = dist
+
+    def point(name, package, version):
+        return _Point(name, _Dist({"Name": package}, version))
+
+    def set_points(points):
+        def fake_entry_points(group):
+            assert group == dc.VLLM_PLATFORM_PLUGIN_GROUP
+            return points
+
+        monkeypatch.setattr(
+            dc.importlib.metadata, "entry_points", fake_entry_points
+        )
+
+    set_points([point("example", "vllm-example-platform", "0.0.0")])
+    expected = [
+        {
+            "name": "example",
+            "package": "vllm-example-platform",
+            "version": "0.0.0",
+        }
+    ]
+    assert dc.vllm_platform_plugins() == expected
+    assert dc.vllm_engine_record()["platform_plugins"] == expected
+
+    # Same entry-point name ties break deterministically by package, version.
+    set_points([
+        point("tpu", "pkg-b", "1.0.0"),
+        point("tpu", "pkg-a", "2.0.0"),
+        point("tpu", "pkg-a", "1.0.0"),
+    ])
+    assert dc.vllm_platform_plugins() == [
+        {"name": "tpu", "package": "pkg-a", "version": "1.0.0"},
+        {"name": "tpu", "package": "pkg-a", "version": "2.0.0"},
+        {"name": "tpu", "package": "pkg-b", "version": "1.0.0"},
+    ]
+
+    # Missing dist, unreadable metadata, or absent Name keep what is readable.
+    set_points([
+        _Point("no-dist", None),
+        _Point("broken", _BrokenDist()),
+        _Point("unnamed", _Dist({}, "0.5.0")),
+    ])
+    assert dc.vllm_platform_plugins() == [
+        {"name": "broken", "package": None, "version": None},
+        {"name": "no-dist", "package": None, "version": None},
+        {"name": "unnamed", "package": None, "version": "0.5.0"},
+    ]
+
+    # Failures enumerating entry points fall back to [].
+    def fail_entry_points(group):
+        assert group == dc.VLLM_PLATFORM_PLUGIN_GROUP
+        raise OSError("corrupt site-packages")
+
+    monkeypatch.setattr(
+        dc.importlib.metadata, "entry_points", fail_entry_points
+    )
+    assert dc.vllm_platform_plugins() == []
+
+    # An in-tree platform registers no entry point.
+    set_points([])
+    assert dc.vllm_engine_record()["platform_plugins"] == []
+
+
 # --------------------------------------------------------------------------- #
 # a terminated run leaves no server behind
 # --------------------------------------------------------------------------- #

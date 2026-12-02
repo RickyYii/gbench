@@ -574,10 +574,13 @@ class ServingEnvironment:
     #: Golden Set server, then config.serve_args_for (the tool-call and reasoning parsers on that
     #: server, --vllm-serve-args on every server).
     serve_args: Optional[Tuple[str, ...]] = None
-    #: The engine a server gbench launches runs (utils.dependency_checks.vllm_engine_record):
-    #: {"vllm_version": the vllm package version of gbench's interpreter, "cli_override": the
-    #: GBENCH_VLLM_BIN command when set, else None}. The interpreter's own path is left out: it
-    #: names a host, not an engine.
+    #: The engine a server gbench launches runs
+    #: (utils.dependency_checks.vllm_engine_record): {"vllm_version": the vllm
+    #: package version of gbench's interpreter, "cli_override": the
+    #: GBENCH_VLLM_BIN command when set, else None}, plus "platform_plugins"
+    #: (each registered vLLM platform plugin, whether or not vLLM activated it
+    #: on this host, as "package version" strings) when any are registered.
+    #: The interpreter's own path is left out: it names a host, not an engine.
     engine: Optional[Dict[str, JSONValue]] = None
     #: The product names of the GPUs the server was given (config.selected_gpus), sorted;
     #: None when no selection was made or nvidia-smi could not name them. The UUIDs are in
@@ -1100,17 +1103,31 @@ def _served_context(config: ConfigLike, context: str, get_max_model_len) -> Unio
 
 
 def _engine_record() -> Dict[str, JSONValue]:
-    """The engine a server gbench launches runs, from the record the runners write
-    (``vllm_engine_record``: package metadata, vLLM is not imported): the vllm version of
-    gbench's interpreter and the ``GBENCH_VLLM_BIN`` command when it replaces that engine."""
+    """The engine a server gbench launches runs, from the record the runners
+    write (``vllm_engine_record``: package metadata, vLLM is not imported): the
+    vllm version of gbench's interpreter, the ``GBENCH_VLLM_BIN`` command when
+    it replaces that engine, and, when any platform plugin is registered with
+    vLLM (an out-of-tree backend, whether or not vLLM activated it on this
+    host), each one as a "package version" string. With none registered (the
+    in-tree platforms) no key is added, so those ids do not move."""
     from ..utils.dependency_checks import VLLM_BIN_ENV, vllm_engine_record
 
     record = vllm_engine_record()
-    return {
+    out: Dict[str, JSONValue] = {
         "vllm_version": record.get("package_version"),
-        "cli_override": (list(record.get("cli") or [])
-                         if record.get("cli_source") == VLLM_BIN_ENV else None),
+        "cli_override": (
+            list(record.get("cli") or [])
+            if record.get("cli_source") == VLLM_BIN_ENV
+            else None
+        ),
     }
+    plugins: List[JSONValue] = [
+        f"{p.get('package') or p.get('name')} {p.get('version') or '?'}"
+        for p in (record.get("platform_plugins") or [])
+    ]
+    if plugins:
+        out["platform_plugins"] = plugins
+    return out
 
 
 @lru_cache(maxsize=None)
