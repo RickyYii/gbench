@@ -37,7 +37,6 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
 ]
 
 # The one binding constraint: gbench's models target pydantic v2, so a fresh resolve must not land

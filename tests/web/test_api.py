@@ -236,6 +236,31 @@ def test_jobs_crud_controls_dry_run_and_sse_logs(tmp_path, monkeypatch):
 
     monkeypatch.setattr("gbench.web.app.run_dry_run", fake_dry_run)
     monkeypatch.setattr("gbench.web.app.run_preflight", fake_preflight)
+    monkeypatch.setattr(
+        "gbench.web.app.hardware_snapshot",
+        lambda: {
+            "gpus": 1,
+            "gpu_mem_gb": 80.0,
+            "cpu_cores": 8,
+            "ram_gb": 64.0,
+            "username": "tester",
+            "hostname": "test-host",
+            "gpu_model": "NVIDIA A100-SXM4-80GB",
+            "gpu_inventory": [
+                {
+                    "index": 0,
+                    "uuid": "GPU-0",
+                    "gpu_name": "NVIDIA A100-SXM4-80GB",
+                    "total_gb": 80.0,
+                    "free_gb": 79.0,
+                    "pids": [],
+                    "idle": True,
+                }
+            ],
+            "nvidia_smi_available": True,
+            "recommended": {"num_gpus": 1},
+        },
+    )
 
     with client:
         hw = client.get("/api/hardware", headers=headers)
