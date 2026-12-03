@@ -299,7 +299,7 @@ def test_build_argv_evals_remote_and_local_parses():
         remote_endpoint="http://127.0.0.1:8000/v1",
         tokenizer="google/gemma-4-E4B-it",
         served_model_id="gemma-4-it",
-        tokenizer_trust_remote_code=True,
+        tokenizer_trust_remote_code=False,
         evals=["bfcl"],
         evals_only=True,
         max_output_tokens=8192,
@@ -312,11 +312,42 @@ def test_build_argv_evals_remote_and_local_parses():
     assert r_parsed.remote_endpoint == "http://127.0.0.1:8000/v1"
     assert r_parsed.tokenizer == "google/gemma-4-E4B-it"
     assert r_parsed.served_model_id == "gemma-4-it"
-    assert r_parsed.tokenizer_trust_remote_code is True
+    assert r_parsed.tokenizer_trust_remote_code is False
     assert r_parsed.parallel_suites == 4
     assert r_parsed.eval_categories == "simple_python"
     assert r_parsed.smoke is True
     assert validate_job_spec(remote_spec) == []
+
+
+def test_tokenizer_trust_remote_code_disallowed_in_web_ui():
+    with pytest.raises(ValidationError, match="tokenizer-trust-remote-code"):
+        JobSpec(
+            mode="evals",
+            models=["gemma-4"],
+            remote_endpoint="http://127.0.0.1:8000/v1",
+            tokenizer="google/gemma-4-E4B-it",
+            tokenizer_trust_remote_code=True,
+            evals=["bfcl"],
+        )
+
+    with pytest.raises(ValidationError, match="tokenizer-trust-remote-code"):
+        JobSpec(
+            mode="performance",
+            models=["google/gemma-4-E4B-it"],
+            num_gpus=1,
+            tokenizer_trust_remote_code=True,
+        )
+
+    unvalidated = JobSpec.model_construct(
+        mode="evals",
+        models=["gemma-4"],
+        remote_endpoint="http://127.0.0.1:8000/v1",
+        tokenizer="google/gemma-4-E4B-it",
+        tokenizer_trust_remote_code=True,
+        evals=["bfcl"],
+    )
+    with pytest.raises(ValueError, match="tokenizer-trust-remote-code"):
+        build_argv(unvalidated)
 
 
 def test_build_argv_golden_and_quality_parses():

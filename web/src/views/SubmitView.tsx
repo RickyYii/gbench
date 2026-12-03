@@ -843,26 +843,6 @@ export function SubmitView({
                       className="input-instrument w-full px-2.5 py-1.5 rounded text-xs font-mono"
                     />
                   </div>
-                  <div className="flex items-center gap-1.5 pt-4">
-                    <label className="flex items-center gap-2 text-xs cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={spec.tokenizer_trust_remote_code}
-                        onChange={(e) =>
-                          onChange({
-                            ...spec,
-                            tokenizer_trust_remote_code: e.target.checked,
-                          })
-                        }
-                        className="accent-[var(--accent)]"
-                      />
-                      <span className="font-mono text-[11px]">--tokenizer-trust-remote-code</span>
-                    </label>
-                    <FieldHelp
-                      title="--tokenizer-trust-remote-code"
-                      text="Load the remote endpoint's tokenizer with trust_remote_code=True in gbench's own prompt-counting and Golden Set template checks."
-                    />
-                  </div>
                 </div>
               </div>
             )}

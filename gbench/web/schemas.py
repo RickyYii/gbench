@@ -273,6 +273,15 @@ class JobSpec(BaseModel):
             return None
         return validate_remote_endpoint(value.strip())
 
+    @field_validator("tokenizer_trust_remote_code")
+    @classmethod
+    def _validate_tokenizer_trust_remote_code(cls, value: bool) -> bool:
+        if value:
+            raise ValueError(
+                "--tokenizer-trust-remote-code is disallowed in the Web UI"
+            )
+        return False
+
     @field_validator("vllm_serve_args")
     @classmethod
     def _validate_serve_args(cls, value: Optional[str]) -> Optional[str]:
