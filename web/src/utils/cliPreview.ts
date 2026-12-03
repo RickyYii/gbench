@@ -293,7 +293,6 @@ export function buildCliTokenGroups(rawSpec: JobSpec): string[][] {
     }
     if (spec.tokenizer) groups.push([`--tokenizer=${spec.tokenizer}`]);
     if (spec.served_model_id) groups.push([`--served-model-id=${spec.served_model_id}`]);
-    if (spec.tokenizer_trust_remote_code) groups.push(['--tokenizer-trust-remote-code']);
   } else {
     if (spec.num_gpus != null) groups.push([`--num-gpus=${spec.num_gpus}`]);
     if (spec.tensor_parallel != null) {

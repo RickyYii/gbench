@@ -257,6 +257,11 @@ def build_argv(
     """Convert a validated JobSpec into an argument vector for gbench.cli."""
     argv: List[str] = []
 
+    if spec.tokenizer_trust_remote_code:
+        raise ValueError(
+            "--tokenizer-trust-remote-code is disallowed in the Web UI"
+        )
+
     if spec.models:
         argv.extend(["--models", *spec.models])
 
@@ -266,8 +271,6 @@ def build_argv(
             argv.append(f"--tokenizer={spec.tokenizer}")
         if spec.served_model_id:
             argv.append(f"--served-model-id={spec.served_model_id}")
-        if spec.tokenizer_trust_remote_code:
-            argv.append("--tokenizer-trust-remote-code")
     else:
         if spec.num_gpus is not None:
             argv.append(f"--num-gpus={spec.num_gpus}")
