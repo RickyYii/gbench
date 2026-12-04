@@ -403,17 +403,19 @@ then this is a gbench-internal wins-or-ties rate and `leaderboard_comparable` st
   often the two position-swapped verdicts agreed) and `judge_invalid_replies` expose the
   judgement quality. `attempts` (from the shared runner) adds pass@3 / pass^3 over the tasks.
 * `coverage`: detailed breakdown by sector (`coverage.by_sector`) and by occupation
-  (`coverage.by_occupation`) tracking task counts across the three pipeline stages:
-  - **starting**: `starting_tasks` loaded in the run or shard;
+  (`coverage.by_occupation`) tracking task and attempt counts across the three pipeline stages:
+  - **starting**: `starting_tasks` loaded in the run or shard, and `attempts` generated;
   - **reference-eligibility**: `reference_eligible_tasks` (tasks with a text-renderable reference
     deliverable), alongside `no_reference_tasks` broken down by `no_reference_by_reason`
     (`no_deliverable_shipped` vs `no_text_rendering`);
-  - **scored**: `scored_tasks`, `scored_comparisons`, `wins`, `ties`, `losses`, and per-group `win_rate`.
+  - **scored**: `scored_tasks`, `scored_comparisons`, `wins`, `ties`, `losses`, and per-group
+    `win_rate` / `win_rate_pct` and `wins_only_rate` / `wins_only_pct` (`None` when a group has no
+    scored comparisons).
 * `macro_win_rate_by_sector_pct` and `macro_win_rate_by_occupation_pct`: unweighted macro-averages
-  across scored sectors and occupations. Headline `accuracy` / `win_rate_pct` is a pooled
-  micro-average across all comparisons; because reference availability drops tasks non-uniformly
-  across sectors (e.g. at the pinned revision, Information retains 14 of 25 tasks while Manufacturing
-  retains 25 of 25; 22 of 44 occupations lose tasks), sectors with higher retention contribute more
+  across scored sectors and occupations (omitted on the top-level result, and `None` in
+  `coverage`, when nothing was scored). Headline `accuracy` / `win_rate_pct` is a pooled
+  micro-average across all comparisons; because reference eligibility and scoring exclusions drop
+  tasks non-uniformly across sectors and occupations, groups with higher retention contribute more
   to the pooled aggregate. Macro rates weight each scored sector or occupation equally to keep the
   evaluated task mix and weighting transparent.
 
@@ -424,6 +426,6 @@ then this is a gbench-internal wins-or-ties rate and `leaderboard_comparable` st
 taken within the shard (N shards run up to N x `--eval-limit` tasks). The result records `shard`,
 `shard_index` and `shard_count`, and a shard of more than one is not leaderboard-comparable (the
 shard reason is named in `leaderboard_comparable_reason`); `gbench --merge` combines the shards'
-results as docs/distributed-gbench.md describes: it re-counts the union of their traces, and
-refuses a suite whose headline is not a correct / scored count over them unless the suite defines
-its own merge.
+results through `merge_shards` (calling `generic_merge` as `docs/distributed-gbench.md` describes
+to re-count the union of their traces, then recomputing `coverage`, `macro_win_rate_by_sector_pct`,
+and `macro_win_rate_by_occupation_pct` across that union).

@@ -830,13 +830,15 @@ def _load_gdpval_samples(
         if references[task_id]["text"]:
             with_reference += 1
 
+        sector_val = str(item.get("sector") or "").strip() or "Unknown"
+        occ_val = str(item.get("occupation") or "").strip() or "Unknown"
         samples.append((
             [{"role": "user", "content": content}],
             json.dumps(criteria),
             {"category": str(item.get("occupation") or item.get("sector") or "knowledge_work"),
              "task_id": task_id,
-             "sector": str(item.get("sector") or "Unknown"),
-             "occupation": str(item.get("occupation") or "Unknown"),
+             "sector": sector_val,
+             "occupation": occ_val,
              "attachments": len(refs),
              "attachments_rendered": rendered,
              "attachments_unavailable": unavailable,
@@ -1006,6 +1008,26 @@ GENERATION_FAILED_STATUSES = ("FAILED", "TIMEOUT", "OVER_CONTEXT")
 _MAX_STORED_REPLY_CHARS = 4000
 
 
+def _eligible_traces(sample_traces: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Traces that entered the pairwise win-rate (scored, not excluded or outage)."""
+    return [
+        t for t in sample_traces
+        if t.get("pairwise_score") is not None and not t.get("scoring_excluded")
+        and t.get("judge_grade") != "JUDGE_OUTAGE"
+    ]
+
+
+def _apply_coverage_fields(target: Dict[str, Any], cov: Dict[str, Any]) -> None:
+    """Attach `coverage` and top-level macro rates (omitted when None)."""
+    target["coverage"] = cov
+    for key in ("macro_win_rate_by_sector_pct", "macro_win_rate_by_occupation_pct"):
+        val = cov.get(key)
+        if val is not None:
+            target[key] = val
+        else:
+            target.pop(key, None)
+
+
 def compute_coverage(
     sample_traces: List[Dict[str, Any]],
     eligible: List[Dict[str, Any]],
@@ -1021,8 +1043,8 @@ def compute_coverage(
             continue
         if tid not in tasks:
             tasks[tid] = {
-                "sector": str(ep.get("sector") or "Unknown"),
-                "occupation": str(ep.get("occupation") or ep.get("category") or "Unknown"),
+                "sector": str(ep.get("sector") or "").strip() or "Unknown",
+                "occupation": str(ep.get("occupation") or "").strip() or "Unknown",
                 "has_reference": t.get("status") != "NO_REFERENCE",
                 "no_reference_reason": t.get("no_reference_reason"),
             }
@@ -1052,7 +1074,7 @@ def compute_coverage(
             cell["sector"] = sec
         return cell
 
-    for tid, info in tasks.items():
+    for info in tasks.values():
         sec = info["sector"]
         occ = info["occupation"]
         if sec not in by_sector:
@@ -1094,6 +1116,8 @@ def compute_coverage(
         by_occupation[occ]["scored_comparisons"] += 1
 
         out = t.get("pairwise_outcome")
+        if out is None and t.get("pairwise_score") is not None:
+            out = _outcome(float(t["pairwise_score"]))
         if out == "win":
             by_sector[sec]["wins"] += 1
             by_occupation[occ]["wins"] += 1
@@ -1113,28 +1137,29 @@ def compute_coverage(
         by_sector[info["sector"]]["attempts"] += 1
         by_occupation[info["occupation"]]["attempts"] += 1
 
-    for cell in list(by_sector.values()) + list(by_occupation.values()):
-        comps = cell["scored_comparisons"]
-        if comps > 0:
-            rate = round((cell["wins"] + cell["ties"]) / comps, 4)
-            cell["win_rate"] = rate
-            cell["win_rate_pct"] = round(rate * 100.0, 2)
-            cell["wins_only_rate"] = round(cell["wins"] / comps, 4)
-            cell["wins_only_pct"] = round(cell["wins_only_rate"] * 100.0, 2)
-        else:
-            cell["win_rate"] = None
-            cell["win_rate_pct"] = None
-            cell["wins_only_rate"] = None
-            cell["wins_only_pct"] = None
+    def _finalize_group(group: Dict[str, Dict[str, Any]]) -> Optional[float]:
+        raw_rates: List[float] = []
+        for cell in group.values():
+            comps = cell["scored_comparisons"]
+            if comps > 0:
+                raw_rate = (cell["wins"] + cell["ties"]) / comps
+                raw_rates.append(raw_rate)
+                cell["win_rate"] = round(raw_rate, 4)
+                cell["win_rate_pct"] = round(raw_rate * 100.0, 2)
+                raw_wins_only = cell["wins"] / comps
+                cell["wins_only_rate"] = round(raw_wins_only, 4)
+                cell["wins_only_pct"] = round(raw_wins_only * 100.0, 2)
+            else:
+                cell["win_rate"] = None
+                cell["win_rate_pct"] = None
+                cell["wins_only_rate"] = None
+                cell["wins_only_pct"] = None
+        return sum(raw_rates) / len(raw_rates) if raw_rates else None
 
     by_sector = dict(sorted(by_sector.items()))
     by_occupation = dict(sorted(by_occupation.items()))
-
-    sec_rates = [v["win_rate"] for v in by_sector.values() if v["win_rate"] is not None]
-    macro_sec = round(sum(sec_rates) / len(sec_rates), 4) if sec_rates else None
-
-    occ_rates = [v["win_rate"] for v in by_occupation.values() if v["win_rate"] is not None]
-    macro_occ = round(sum(occ_rates) / len(occ_rates), 4) if occ_rates else None
+    raw_macro_sec = _finalize_group(by_sector)
+    raw_macro_occ = _finalize_group(by_occupation)
 
     n_starting = len(tasks)
     n_eligible = sum(1 for info in tasks.values() if info["has_reference"])
@@ -1146,19 +1171,53 @@ def compute_coverage(
         "starting_tasks": n_starting,
         "reference_eligible_tasks": n_eligible,
         "scored_tasks": n_scored,
-        "macro_win_rate_by_sector": macro_sec,
-        "macro_win_rate_by_sector_pct": round(macro_sec * 100.0, 2) if macro_sec is not None else None,
-        "macro_win_rate_by_occupation": macro_occ,
-        "macro_win_rate_by_occupation_pct": round(macro_occ * 100.0, 2) if macro_occ is not None else None,
+        "macro_win_rate_by_sector": (
+            round(raw_macro_sec, 4) if raw_macro_sec is not None else None
+        ),
+        "macro_win_rate_by_sector_pct": (
+            round(raw_macro_sec * 100.0, 2) if raw_macro_sec is not None else None
+        ),
+        "macro_win_rate_by_occupation": (
+            round(raw_macro_occ, 4) if raw_macro_occ is not None else None
+        ),
+        "macro_win_rate_by_occupation_pct": (
+            round(raw_macro_occ * 100.0, 2) if raw_macro_occ is not None else None
+        ),
         "weighting_note": (
             "Headline win_rate is a pooled micro-average over all scored comparisons. "
-            "Because reference eligibility drops tasks non-uniformly across sectors "
-            "(e.g., Information retains 14 of 25 tasks while Manufacturing retains 25 of 25), "
-            "sectors and occupations with higher retention contribute more to the aggregate. "
-            "Macro rates (macro_win_rate_by_sector and macro_win_rate_by_occupation) weight each "
-            "scored sector or occupation equally."
+            "Because reference eligibility and scoring exclusions drop tasks non-uniformly "
+            "across sectors and occupations, groups with higher retention contribute more to "
+            "the pooled aggregate. Macro rates (macro_win_rate_by_sector and "
+            "macro_win_rate_by_occupation) weight each scored sector or occupation equally."
         ),
     }
+
+
+def merge_shards(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The merged result of a sharded gdpval run (`gbench --merge`): the generic merge over
+    the union of `sample_traces`, with `coverage` and the macro sector/occupation win rates
+    recomputed over that union rather than kept from one shard or left in
+    `merge_unreconciled_fields`.
+    """
+    from ...merge import generic_merge
+
+    merged = generic_merge("gdpval", results)
+    traces = merged.get("sample_traces") or []
+    cov = compute_coverage(traces, _eligible_traces(traces))
+    _apply_coverage_fields(merged, cov)
+    if isinstance(merged.get("gdpval_report"), dict):
+        merged["gdpval_report"] = {**merged["gdpval_report"], "coverage": cov}
+    unreconciled = merged.get("merge_unreconciled_fields")
+    if isinstance(unreconciled, dict):
+        for key in (
+            "coverage",
+            "macro_win_rate_by_sector_pct",
+            "macro_win_rate_by_occupation_pct",
+        ):
+            unreconciled.pop(key, None)
+        if not unreconciled:
+            merged.pop("merge_unreconciled_fields", None)
+    return merged
 
 
 def _make_scorer(judge_model: Optional[str], judge_concurrency: int, metrics: Dict[str, Any],
@@ -1300,9 +1359,7 @@ def _make_scorer(judge_model: Optional[str], judge_concurrency: int, metrics: Di
 
         # One comparison per generated sample (the paper pools every sample's comparisons, 9
         # per task); the task counts below are distinct tasks.
-        eligible = [t for t in sample_traces
-                    if t.get("pairwise_score") is not None and not t.get("scoring_excluded")
-                    and t.get("judge_grade") != "JUDGE_OUTAGE"]
+        eligible = _eligible_traces(sample_traces)
         scores = [t["pairwise_score"] for t in eligible]
         n = len(scores)
         outcomes = [_outcome(s) for s in scores]
@@ -1528,11 +1585,7 @@ def run_gdpval(
     reasons += clip_reasons(rep)
     cov = rep.get("coverage") or {}
     if cov:
-        result["coverage"] = cov
-        if cov.get("macro_win_rate_by_sector_pct") is not None:
-            result["macro_win_rate_by_sector_pct"] = cov["macro_win_rate_by_sector_pct"]
-        if cov.get("macro_win_rate_by_occupation_pct") is not None:
-            result["macro_win_rate_by_occupation_pct"] = cov["macro_win_rate_by_occupation_pct"]
+        _apply_coverage_fields(result, cov)
     result["leaderboard_comparable"] = False
     result["leaderboard_comparable_reason"] = (
         "; ".join(reasons) + "; a gbench-internal wins-or-ties rate, not OpenAI's GDPval number")

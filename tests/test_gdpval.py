@@ -424,101 +424,220 @@ def test_loader_retains_sector_and_occupation_in_sample_metadata():
     assert meta["occupation"] == "Software Developers"
 
 
-def test_make_scorer_computes_coverage_end_to_end():
-    """Execute the real _make_scorer async pipeline with position-swapped judging,
-    verifying that coverage tracks starting, reference-eligible, and scored stages.
-    """
-    from gbench.runners.eval_suites import base
+@pytest.mark.parametrize("bad", [None, "", "   "])
+def test_loader_missing_or_empty_sector_and_occupation_fallback_to_unknown(bad):
+    row = dict(_ROW, sector=bad, occupation=bad)
+    row_missing = {k: v for k, v in _ROW.items() if k not in ("sector", "occupation")}
+    samples, _ = _load([row, row_missing])
+    for sample in samples:
+        meta = sample[2]
+        assert meta["sector"] == "Unknown"
+        assert meta["occupation"] == "Unknown"
 
+
+def test_compute_coverage_unknown_fallback_and_unrounded_macro_rates():
+    # Missing, None, or empty sector/occupation must fall back to "Unknown",
+    # even when `category` is populated on extra_payload.
+    traces_unknown = [
+        {"extra_payload": {"task_id": "t_none", "category": "Information",
+                           "sector": None, "occupation": None},
+         "status": "OK", "pairwise_score": 1.0, "pairwise_outcome": "win"},
+        {"extra_payload": {"task_id": "t_empty", "category": "Manufacturing",
+                           "sector": "", "occupation": "   "},
+         "status": "OK", "pairwise_score": 0.0, "pairwise_outcome": "loss"},
+        {"extra_payload": {"task_id": "t_missing", "category": "Retail"},
+         "status": "OK", "pairwise_score": 1.0, "pairwise_outcome": "win"},
+    ]
+    cov_u = G.compute_coverage(traces_unknown, traces_unknown)
+    assert list(cov_u["by_sector"]) == ["Unknown"]
+    assert list(cov_u["by_occupation"]) == ["Unknown"]
+    assert cov_u["by_sector"]["Unknown"]["scored_tasks"] == 3
+    assert cov_u["by_sector"]["Unknown"]["wins"] == 2
+    assert cov_u["by_sector"]["Unknown"]["losses"] == 1
+
+    # Unrounded macro averaging avoids double-rounding drift:
+    # 1/6 (0.1667), 1/6 (0.1667), 2/3 (0.6667) -> exact mean is 1/3 (33.33%),
+    # whereas averaging the rounded 4-decimal rates gives 0.333367 -> 33.34%.
+    def _group(tid, sec, occ, wins, total):
+        return [
+            {"extra_payload": {"task_id": tid, "sector": sec, "occupation": occ},
+             "status": "OK",
+             "pairwise_score": 1.0 if i < wins else 0.0,
+             "pairwise_outcome": "win" if i < wins else "loss"}
+            for i in range(total)
+        ]
+
+    traces_prec = (
+        _group("t1", "S1", "OccA", 1, 6)
+        + _group("t2", "S2", "OccB", 1, 6)
+        + _group("t3", "S3", "OccC", 2, 3)
+    )
+    cov_p = G.compute_coverage(traces_prec, traces_prec)
+    assert cov_p["macro_win_rate_by_occupation"] == 0.3333
+    assert cov_p["macro_win_rate_by_occupation_pct"] == 33.33
+    assert cov_p["macro_win_rate_by_sector"] == 0.3333
+    assert cov_p["macro_win_rate_by_sector_pct"] == 33.33
+
+
+def _position_aware_judge(prompt: str):
+    """Judge helper that reads deliverable A and B text to return deterministic
+    position-swapped verdicts (or simulate JUDGE_OUTAGE).
+    """
+    a = prompt.split("# DELIVERABLE A\n", 1)[1].split("\n\n# DELIVERABLE B\n", 1)[0].strip()
+    b = prompt.split("# DELIVERABLE B\n", 1)[1].split("\n\nReply with ONLY", 1)[0].strip()
+    if "OUTAGE" in a or "OUTAGE" in b:
+        return None, "JUDGE_OUTAGE"
+    if "TIE" in a or "TIE" in b:
+        return json.dumps({"winner": "tie"}), "gemini-3.6-flash"
+    if "WIN" in a:
+        return json.dumps({"winner": "A"}), "gemini-3.6-flash"
+    if "WIN" in b:
+        return json.dumps({"winner": "B"}), "gemini-3.6-flash"
+    if "LOSS" in a:
+        return json.dumps({"winner": "B"}), "gemini-3.6-flash"
+    if "LOSS" in b:
+        return json.dumps({"winner": "A"}), "gemini-3.6-flash"
+    return json.dumps({"winner": "tie"}), "gemini-3.6-flash"
+
+
+def test_make_scorer_computes_coverage_end_to_end():
+    """Execute the real _make_scorer async pipeline with unequal groups, mixed
+    outcomes (win/tie/loss), no_text_rendering, JUDGE_OUTAGE, and TIMEOUT.
+    """
     rubric = json.dumps([{"score": 5, "criterion": "c"}])
+
+    def _tr(tid, sec, occ, resp, status=None):
+        tr = {"extra_payload": {"task_id": tid, "sector": sec, "occupation": occ},
+              "gold_answer": rubric, "response_text": resp,
+              "messages": [{"role": "user", "content": f"Prompt {tid}"}]}
+        if status is not None:
+            tr["status"] = status
+        return tr
+
     traces = [
-        # Task 1: Information / Software Developers (scored)
-        {"extra_payload": {"task_id": "t1", "sector": "Information", "occupation": "Software Developers"},
-         "gold_answer": rubric, "response_text": "Answer 1",
-         "messages": [{"role": "user", "content": "Prompt 1"}]},
-        {"extra_payload": {"task_id": "t1", "sector": "Information", "occupation": "Software Developers"},
-         "gold_answer": rubric, "response_text": "Answer 1 retry",
-         "messages": [{"role": "user", "content": "Prompt 1"}]},
-        # Task 2: Information / Technical Writers (no reference shipped)
-        {"extra_payload": {"task_id": "t2", "sector": "Information", "occupation": "Technical Writers"},
-         "gold_answer": rubric, "response_text": "Answer 2",
-         "messages": [{"role": "user", "content": "Prompt 2"}]},
-        # Task 3: Manufacturing / Mechanical Engineers (scored)
-        {"extra_payload": {"task_id": "t3", "sector": "Manufacturing", "occupation": "Mechanical Engineers"},
-         "gold_answer": rubric, "response_text": "Answer 3",
-         "messages": [{"role": "user", "content": "Prompt 3"}]},
+        # Information: 5 starting tasks, 3 reference-eligible, 1 scored (1 win)
+        _tr("t1", "Information", "Software Developers", "Answer WIN"),
+        _tr("t2", "Information", "Technical Writers", "Answer WIN"),      # no_text_rendering
+        _tr("t3", "Information", "Editors", "Answer WIN"),                # no_deliverable_shipped
+        _tr("t4", "Information", "Software Developers", "Answer OUTAGE"), # JUDGE_OUTAGE
+        _tr("t5", "Information", "Editors", None, status="TIMEOUT"),      # generation failed
+        # Manufacturing: 2 starting tasks, 2 reference-eligible, 2 scored (5 comparisons)
+        # Industrial Engineers: 1 win, 1 tie, 1 loss -> win_rate=2/3, wins_only=1/3
+        _tr("t6", "Manufacturing", "Industrial Engineers", "Answer WIN"),
+        _tr("t6", "Manufacturing", "Industrial Engineers", "Answer TIE"),
+        _tr("t6", "Manufacturing", "Industrial Engineers", "Answer LOSS"),
+        # Mechanical Engineers: 2 losses -> win_rate=0.0, wins_only=0.0
+        _tr("t7", "Manufacturing", "Mechanical Engineers", "Answer LOSS"),
+        _tr("t7", "Manufacturing", "Mechanical Engineers", "Answer LOSS"),
     ]
     refs = {
-        "t1": {"text": "Expert text for t1", "note": None, "n_files": 1},
-        "t2": {"text": None, "note": "no reference deliverable", "n_files": 0},
-        "t3": {"text": "Expert text for t3", "note": None, "n_files": 1},
+        "t1": {"text": "Expert t1", "note": None, "n_files": 1},
+        "t2": {"text": None, "note": "[attachment 'Scan.pdf' has no text]", "n_files": 1},
+        "t3": {"text": None, "note": "no reference deliverable", "n_files": 0},
+        "t4": {"text": "Expert t4", "note": None, "n_files": 1},
+        "t5": {"text": "Expert t5", "note": None, "n_files": 1},
+        "t6": {"text": "Expert t6", "note": None, "n_files": 1},
+        "t7": {"text": "Expert t7", "note": None, "n_files": 1},
     }
 
     async def fake_judge(prompt):
-        # A tie in position-swapped calls gives pairwise_score 0.5
-        return json.dumps({"winner": "tie"}), "gemini-3.6-flash"
+        return _position_aware_judge(prompt)
 
     metrics = {}
     with mock.patch.object(G, "judge_generate_cascade", fake_judge):
         asyncio.run(G._make_scorer(None, 2, metrics, refs)(traces))
 
-    assert "gdpval_report" in metrics
-    cov = metrics["gdpval_report"]["coverage"]
+    rep = metrics["gdpval_report"]
+    cov = rep["coverage"]
 
-    # Starting stage
-    assert cov["starting_tasks"] == 3
-    assert cov["by_sector"]["Information"]["starting_tasks"] == 2
-    assert cov["by_sector"]["Manufacturing"]["starting_tasks"] == 1
+    # Pooled micro-average: 3 wins+ties out of 6 scored comparisons -> 0.5
+    assert rep["win_rate"] == 0.5
+    assert rep["wins_only_rate"] == 0.3333
 
-    # Reference-eligibility stage
-    assert cov["reference_eligible_tasks"] == 2
-    assert cov["by_sector"]["Information"]["reference_eligible_tasks"] == 1
-    assert cov["by_sector"]["Information"]["no_reference_tasks"] == 1
-    assert cov["by_sector"]["Information"]["no_reference_by_reason"]["no_deliverable_shipped"] == 1
-    assert cov["by_sector"]["Manufacturing"]["reference_eligible_tasks"] == 1
+    # Overall stage counts
+    assert cov["starting_tasks"] == 7
+    assert cov["reference_eligible_tasks"] == 5
+    assert cov["scored_tasks"] == 3
 
-    # Scored stage
-    assert cov["scored_tasks"] == 2
-    assert cov["by_sector"]["Information"]["scored_tasks"] == 1
-    assert cov["by_sector"]["Information"]["scored_comparisons"] == 2
-    assert cov["by_sector"]["Information"]["win_rate"] == 1.0  # ties count as wins/ties
-    assert cov["by_sector"]["Manufacturing"]["scored_tasks"] == 1
-    assert cov["by_sector"]["Manufacturing"]["scored_comparisons"] == 1
-    assert cov["by_sector"]["Manufacturing"]["win_rate"] == 1.0
+    # Information breakdown
+    info = cov["by_sector"]["Information"]
+    assert info["starting_tasks"] == 5
+    assert info["reference_eligible_tasks"] == 3
+    assert info["no_reference_tasks"] == 2
+    assert info["no_reference_by_reason"] == {
+        "no_deliverable_shipped": 1, "no_text_rendering": 1,
+    }
+    assert info["scored_tasks"] == 1
+    assert info["scored_comparisons"] == 1
+    assert info["attempts"] == 5
+    assert info["wins"] == 1 and info["ties"] == 0 and info["losses"] == 0
+    assert info["win_rate"] == 1.0 and info["wins_only_rate"] == 1.0
 
-    # Macro averages
-    assert cov["macro_win_rate_by_sector"] == 1.0
-    assert cov["macro_win_rate_by_sector_pct"] == 100.0
-    assert cov["macro_win_rate_by_occupation"] == 1.0
+    # Manufacturing breakdown
+    mfg = cov["by_sector"]["Manufacturing"]
+    assert mfg["starting_tasks"] == 2
+    assert mfg["reference_eligible_tasks"] == 2
+    assert mfg["no_reference_tasks"] == 0
+    assert mfg["scored_tasks"] == 2
+    assert mfg["scored_comparisons"] == 5
+    assert mfg["attempts"] == 5
+    assert mfg["wins"] == 1 and mfg["ties"] == 1 and mfg["losses"] == 3
+    assert mfg["win_rate"] == 0.4 and mfg["win_rate_pct"] == 40.0
+    assert mfg["wins_only_rate"] == 0.2 and mfg["wins_only_pct"] == 20.0
+
+    # Occupation breakdown (scored vs unscored)
+    ind = cov["by_occupation"]["Industrial Engineers"]
+    assert ind["win_rate"] == 0.6667 and ind["wins_only_rate"] == 0.3333
+    assert cov["by_occupation"]["Mechanical Engineers"]["win_rate"] == 0.0
+    assert cov["by_occupation"]["Technical Writers"]["win_rate"] is None
+    assert cov["by_occupation"]["Technical Writers"]["no_reference_by_reason"] == {
+        "no_deliverable_shipped": 0, "no_text_rendering": 1,
+    }
+    assert cov["by_occupation"]["Editors"]["win_rate"] is None
+
+    # Macro vs pooled divergence:
+    # Sector macro: (1.0 + 0.4) / 2 = 0.7 (70.0%) vs pooled 0.5 (50.0%)
+    assert cov["macro_win_rate_by_sector"] == 0.7
+    assert cov["macro_win_rate_by_sector_pct"] == 70.0
+    # Occupation macro: (1.0 + 2/3 + 0.0) / 3 = 5/9 = 0.5556 (55.56%)
+    assert cov["macro_win_rate_by_occupation"] == 0.5556
+    assert cov["macro_win_rate_by_occupation_pct"] == 55.56
 
 
-def test_run_gdpval_full_pipeline_coverage_reporting(monkeypatch):
-    """Execute the full run_gdpval suite through base.run_eval_suite without mocking
-    _make_scorer, ensuring real coverage calculation and result attachment.
+def test_run_gdpval_zero_scored_tasks_withholds_coverage_rates(monkeypatch):
+    """When 0 tasks can be scored (NO_REFERENCE, FAILED, JUDGE_OUTAGE), win_rate is None,
+    top-level macro_win_rate_by_*_pct are omitted, and no 0.0 or ZeroDivisionError occurs.
     """
     from gbench.runners.eval_suites import base
 
     rubric = json.dumps([{"score": 5, "criterion": "c"}])
     samples = [
-        ([{"role": "user", "content": "Task 1 prompt"}], rubric,
-         {"task_id": "t1", "sector": "Information", "occupation": "Software Developers", "category": "Software Developers"}),
-        ([{"role": "user", "content": "Task 2 prompt"}], rubric,
-         {"task_id": "t2", "sector": "Information", "occupation": "Technical Writers", "category": "Technical Writers"}),
-        ([{"role": "user", "content": "Task 3 prompt"}], rubric,
-         {"task_id": "t3", "sector": "Manufacturing", "occupation": "Mechanical Engineers", "category": "Mechanical Engineers"}),
+        ([{"role": "user", "content": "P1"}], rubric,
+         {"task_id": "t1", "sector": "Information", "occupation": "Writers", "category": "Writers"}),
+        ([{"role": "user", "content": "P2"}], rubric,
+         {"task_id": "t2", "sector": "Information", "occupation": "Editors", "category": "Editors"}),
+        ([{"role": "user", "content": "P3"}], rubric,
+         {"task_id": "t3", "sector": "Manufacturing", "occupation": "Engineers",
+          "category": "Engineers"}),
+        ([{"role": "user", "content": "P4"}], rubric,
+         {"task_id": "t4", "sector": "Manufacturing", "occupation": "Chemists",
+          "category": "Chemists"}),
     ]
     refs = {
-        "t1": {"text": "Expert deliverable t1", "note": None, "n_files": 1},
-        "t2": {"text": None, "note": "no deliverable shipped", "n_files": 0},
-        "t3": {"text": "Expert deliverable t3", "note": None, "n_files": 1},
+        "t1": {"text": None, "note": "no deliverable shipped", "n_files": 0},
+        "t2": {"text": None, "note": "scan pdf without text", "n_files": 1},
+        "t3": {"text": "Expert t3", "note": None, "n_files": 1},
+        "t4": {"text": "Expert t4", "note": None, "n_files": 1},
     }
 
-    async def fake_send(*args, **kwargs):
-        return base.Reply(text="Candidate model deliverable answer", tool_calls=None, finish_reason="stop")
+    async def fake_send(**kw):
+        prompt = kw["messages"][0]["content"]
+        if prompt == "P3":
+            return base.Reply(text=None, tool_calls=None, error="HTTP 500")
+        return base.Reply(text="Answer OUTAGE", tool_calls=None, finish_reason="stop")
 
     async def fake_judge(prompt):
-        # Deliverable A wins
-        return json.dumps({"winner": "A"}), "gemini-3.6-flash"
+        return _position_aware_judge(prompt)
 
     monkeypatch.setattr(G, "gemini_required_skip", lambda *a: None)
     monkeypatch.setattr(G, "_load_gdpval_samples", lambda limit=None: (samples, refs))
@@ -527,138 +646,63 @@ def test_run_gdpval_full_pipeline_coverage_reporting(monkeypatch):
 
     res = G.run_gdpval("test-model", "http://127.0.0.1:8000/v1", 1, attempt_count=1)
 
-    assert "coverage" in res
+    assert res["accuracy"] is None
+    assert res["status"] == "failed"
+    assert res["accuracy_withheld_reason"]
+    assert "macro_win_rate_by_sector_pct" not in res
+    assert "macro_win_rate_by_occupation_pct" not in res
+
     cov = res["coverage"]
-    assert cov["starting_tasks"] == 3
+    assert cov["starting_tasks"] == 4
     assert cov["reference_eligible_tasks"] == 2
-    assert cov["scored_tasks"] == 2
-
-    # Information: 2 starting, 1 reference-eligible, 1 scored
-    info = cov["by_sector"]["Information"]
-    assert info["starting_tasks"] == 2
-    assert info["reference_eligible_tasks"] == 1
-    assert info["no_reference_tasks"] == 1
-    assert info["scored_tasks"] == 1
-
-    # Manufacturing: 1 starting, 1 reference-eligible, 1 scored
-    mfg = cov["by_sector"]["Manufacturing"]
-    assert mfg["starting_tasks"] == 1
-    assert mfg["reference_eligible_tasks"] == 1
-    assert mfg["scored_tasks"] == 1
-
-    # Top-level macro fields
-    assert "macro_win_rate_by_sector_pct" in res
-    assert "macro_win_rate_by_occupation_pct" in res
-    assert "Coverage breakdown by sector and occupation" in res["scoring_note"]
-
-
-
-# --------------------------------------------------------------------------- #
-# coverage breakdown by sector and occupation (Issue #12)
-# --------------------------------------------------------------------------- #
-def test_loader_retains_sector_and_occupation_in_sample_metadata():
-    row = dict(_ROW, sector="Information", occupation="Software Developers")
-    samples, _ = _load([row])
-    meta = samples[0][2]
-    assert meta["sector"] == "Information"
-    assert meta["occupation"] == "Software Developers"
-
-
-def test_make_scorer_computes_coverage_end_to_end():
-    """Execute the real _make_scorer async pipeline with position-swapped judging,
-    verifying that coverage tracks starting, reference-eligible, and scored stages.
-    """
-    from gbench.runners.eval_suites import base
-
-    rubric = json.dumps([{"score": 5, "criterion": "c"}])
-    traces = [
-        # Task 1: Information / Software Developers (scored)
-        {"extra_payload": {"task_id": "t1", "sector": "Information", "occupation": "Software Developers"},
-         "gold_answer": rubric, "response_text": "Answer 1",
-         "messages": [{"role": "user", "content": "Prompt 1"}]},
-        {"extra_payload": {"task_id": "t1", "sector": "Information", "occupation": "Software Developers"},
-         "gold_answer": rubric, "response_text": "Answer 1 retry",
-         "messages": [{"role": "user", "content": "Prompt 1"}]},
-        # Task 2: Information / Technical Writers (no reference shipped)
-        {"extra_payload": {"task_id": "t2", "sector": "Information", "occupation": "Technical Writers"},
-         "gold_answer": rubric, "response_text": "Answer 2",
-         "messages": [{"role": "user", "content": "Prompt 2"}]},
-        # Task 3: Manufacturing / Mechanical Engineers (scored)
-        {"extra_payload": {"task_id": "t3", "sector": "Manufacturing", "occupation": "Mechanical Engineers"},
-         "gold_answer": rubric, "response_text": "Answer 3",
-         "messages": [{"role": "user", "content": "Prompt 3"}]},
-    ]
-    refs = {
-        "t1": {"text": "Expert text for t1", "note": None, "n_files": 1},
-        "t2": {"text": None, "note": "no reference deliverable", "n_files": 0},
-        "t3": {"text": "Expert text for t3", "note": None, "n_files": 1},
-    }
-
-    async def fake_judge(prompt):
-        # A tie in position-swapped calls gives pairwise_score 0.5
-        return json.dumps({"winner": "tie"}), "gemini-3.6-flash"
-
-    metrics = {}
-    with mock.patch.object(G, "judge_generate_cascade", fake_judge):
-        asyncio.run(G._make_scorer(None, 2, metrics, refs)(traces))
-
-    assert "gdpval_report" in metrics
-    cov = metrics["gdpval_report"]["coverage"]
-
-    # Starting stage
-    assert cov["starting_tasks"] == 3
-    assert cov["by_sector"]["Information"]["starting_tasks"] == 2
-    assert cov["by_sector"]["Manufacturing"]["starting_tasks"] == 1
-
-    # Reference-eligibility stage
-    assert cov["reference_eligible_tasks"] == 2
-    assert cov["by_sector"]["Information"]["reference_eligible_tasks"] == 1
-    assert cov["by_sector"]["Information"]["no_reference_tasks"] == 1
-    assert cov["by_sector"]["Information"]["no_reference_by_reason"]["no_deliverable_shipped"] == 1
-    assert cov["by_sector"]["Manufacturing"]["reference_eligible_tasks"] == 1
-
-    # Scored stage
-    assert cov["scored_tasks"] == 2
-    assert cov["by_sector"]["Information"]["scored_tasks"] == 1
-    assert cov["by_sector"]["Information"]["scored_comparisons"] == 2
-    assert cov["by_sector"]["Information"]["win_rate"] == 1.0  # ties count as wins/ties
-    assert cov["by_sector"]["Manufacturing"]["scored_tasks"] == 1
-    assert cov["by_sector"]["Manufacturing"]["scored_comparisons"] == 1
-    assert cov["by_sector"]["Manufacturing"]["win_rate"] == 1.0
-
-    # Macro averages
-    assert cov["macro_win_rate_by_sector"] == 1.0
-    assert cov["macro_win_rate_by_sector_pct"] == 100.0
-    assert cov["macro_win_rate_by_occupation"] == 1.0
+    assert cov["scored_tasks"] == 0
+    assert cov["macro_win_rate_by_sector"] is None
+    assert cov["macro_win_rate_by_sector_pct"] is None
+    assert cov["macro_win_rate_by_occupation"] is None
+    assert cov["macro_win_rate_by_occupation_pct"] is None
+    for cell in list(cov["by_sector"].values()) + list(cov["by_occupation"].values()):
+        assert cell["win_rate"] is None
+        assert cell["win_rate_pct"] is None
+        assert cell["wins_only_rate"] is None
+        assert cell["wins_only_pct"] is None
 
 
 def test_run_gdpval_full_pipeline_coverage_reporting(monkeypatch):
     """Execute the full run_gdpval suite through base.run_eval_suite without mocking
-    _make_scorer, ensuring real coverage calculation and result attachment.
+    _make_scorer, ensuring unequal groups produce divergent pooled vs macro rates.
     """
     from gbench.runners.eval_suites import base
 
     rubric = json.dumps([{"score": 5, "criterion": "c"}])
     samples = [
-        ([{"role": "user", "content": "Task 1 prompt"}], rubric,
-         {"task_id": "t1", "sector": "Information", "occupation": "Software Developers", "category": "Software Developers"}),
-        ([{"role": "user", "content": "Task 2 prompt"}], rubric,
-         {"task_id": "t2", "sector": "Information", "occupation": "Technical Writers", "category": "Technical Writers"}),
-        ([{"role": "user", "content": "Task 3 prompt"}], rubric,
-         {"task_id": "t3", "sector": "Manufacturing", "occupation": "Mechanical Engineers", "category": "Mechanical Engineers"}),
+        ([{"role": "user", "content": "Prompt t1"}], rubric,
+         {"task_id": "t1", "sector": "Information", "occupation": "Software Developers",
+          "category": "Software Developers"}),
+        ([{"role": "user", "content": "Prompt t2"}], rubric,
+         {"task_id": "t2", "sector": "Information", "occupation": "Technical Writers",
+          "category": "Technical Writers"}),
+        ([{"role": "user", "content": "Prompt t3"}], rubric,
+         {"task_id": "t3", "sector": "Manufacturing", "occupation": "Mechanical Engineers",
+          "category": "Mechanical Engineers"}),
+        ([{"role": "user", "content": "Prompt t4"}], rubric,
+         {"task_id": "t4", "sector": "Manufacturing", "occupation": "Industrial Engineers",
+          "category": "Industrial Engineers"}),
     ]
     refs = {
-        "t1": {"text": "Expert deliverable t1", "note": None, "n_files": 1},
+        "t1": {"text": "Expert t1", "note": None, "n_files": 1},
         "t2": {"text": None, "note": "no deliverable shipped", "n_files": 0},
-        "t3": {"text": "Expert deliverable t3", "note": None, "n_files": 1},
+        "t3": {"text": "Expert t3", "note": None, "n_files": 1},
+        "t4": {"text": "Expert t4", "note": None, "n_files": 1},
     }
 
-    async def fake_send(*args, **kwargs):
-        return base.Reply(text="Candidate model deliverable answer", tool_calls=None, finish_reason="stop")
+    async def fake_send(**kw):
+        prompt = kw["messages"][0]["content"]
+        # t1 wins; t3 wins; t4 loses -> Information 1/1 (100%), Manufacturing 1/2 (50%)
+        text = "Answer LOSS" if prompt == "Prompt t4" else "Answer WIN"
+        return base.Reply(text=text, tool_calls=None, finish_reason="stop")
 
     async def fake_judge(prompt):
-        # Deliverable A wins
-        return json.dumps({"winner": "A"}), "gemini-3.6-flash"
+        return _position_aware_judge(prompt)
 
     monkeypatch.setattr(G, "gemini_required_skip", lambda *a: None)
     monkeypatch.setattr(G, "_load_gdpval_samples", lambda limit=None: (samples, refs))
@@ -667,27 +711,118 @@ def test_run_gdpval_full_pipeline_coverage_reporting(monkeypatch):
 
     res = G.run_gdpval("test-model", "http://127.0.0.1:8000/v1", 1, attempt_count=1)
 
-    assert "coverage" in res
+    # Pooled: 2/3 = 66.67%; Sector macro: (100% + 50%) / 2 = 75.0%
+    assert res["accuracy"] == 66.67
+    assert res["macro_win_rate_by_sector_pct"] == 75.0
+    # Occupation macro: (100% + 100% + 0%) / 3 = 66.67%
+    assert res["macro_win_rate_by_occupation_pct"] == 66.67
+
     cov = res["coverage"]
-    assert cov["starting_tasks"] == 3
-    assert cov["reference_eligible_tasks"] == 2
-    assert cov["scored_tasks"] == 2
-
-    # Information: 2 starting, 1 reference-eligible, 1 scored
-    info = cov["by_sector"]["Information"]
-    assert info["starting_tasks"] == 2
-    assert info["reference_eligible_tasks"] == 1
-    assert info["no_reference_tasks"] == 1
-    assert info["scored_tasks"] == 1
-
-    # Manufacturing: 1 starting, 1 reference-eligible, 1 scored
-    mfg = cov["by_sector"]["Manufacturing"]
-    assert mfg["starting_tasks"] == 1
-    assert mfg["reference_eligible_tasks"] == 1
-    assert mfg["scored_tasks"] == 1
-
-    # Top-level macro fields
-    assert "macro_win_rate_by_sector_pct" in res
-    assert "macro_win_rate_by_occupation_pct" in res
+    assert cov["starting_tasks"] == 4
+    assert cov["reference_eligible_tasks"] == 3
+    assert cov["scored_tasks"] == 3
+    assert cov["by_sector"]["Information"]["no_reference_tasks"] == 1
+    assert cov["by_sector"]["Manufacturing"]["scored_tasks"] == 2
     assert "Coverage breakdown by sector and occupation" in res["scoring_note"]
+
+
+def test_merge_shards_recomputes_coverage_and_macro_rates():
+    """merge_shards recomputes coverage and macro win rates over the union of traces,
+    even when shards happen to agree on the rounded shard-level macro percentage.
+    """
+    from gbench.merge import merge_suite
+
+    def _trace(tid, idx, sec, occ, ok=True, status="OK", no_ref_reason=None,
+               judge_grade=None):
+        tr = {
+            "sample_key": f"sha256:{tid}-{idx}",
+            "global_idx": idx,
+            "attempt_idx": 0,
+            "category": occ,
+            "extra_payload": {"task_id": tid, "sector": sec, "occupation": occ},
+            "status": status,
+        }
+        if no_ref_reason:
+            tr["no_reference_reason"] = no_ref_reason
+            tr["scoring_excluded"] = True
+            tr["is_correct"] = False
+        elif judge_grade == "JUDGE_OUTAGE":
+            tr["judge_grade"] = "JUDGE_OUTAGE"
+            tr["is_correct"] = False
+        else:
+            tr["pairwise_score"] = 1.0 if ok else 0.0
+            tr["pairwise_outcome"] = "win" if ok else "loss"
+            tr["is_correct"] = ok
+        return tr
+
+    # Shard 1: Info 1/1 (100%), Mfg 0/2 (0%) -> shard macro = 50.0%
+    s1_traces = (
+        [_trace("t_info_1", 0, "Information", "Software Developers", ok=True)]
+        + [_trace(f"t_mfg_1_{i}", 1 + i, "Manufacturing", "Industrial Engineers", ok=False)
+           for i in range(2)]
+        + [_trace("t_noref", 3, "Information", "Technical Writers",
+                  status="NO_REFERENCE", no_ref_reason="no_text_rendering")]
+    )
+    # Shard 2: Info 1/9 (11.11%), Mfg 8/9 (88.89%) -> shard macro = 50.0%
+    s2_traces = (
+        [_trace(f"t_info_2_{i}", 10 + i, "Information", "Software Developers", ok=(i == 0))
+         for i in range(9)]
+        + [_trace(f"t_mfg_2_{i}", 20 + i, "Manufacturing", "Industrial Engineers", ok=(i < 8))
+           for i in range(9)]
+        + [_trace("t_outage", 30, "Manufacturing", "Industrial Engineers",
+                  judge_grade="JUDGE_OUTAGE")]
+    )
+
+    def _make_shard(shard_label, traces):
+        scored = [t for t in traces if t.get("pairwise_score") is not None]
+        correct = sum(1 for t in scored if t["is_correct"])
+        cov = G.compute_coverage(traces, scored)
+        return {
+            "eval_name": "gdpval",
+            "shard": shard_label,
+            "status": "success",
+            "accuracy": round(correct / len(scored) * 100.0, 2) if scored else None,
+            "sample_traces": traces,
+            "coverage": cov,
+            "macro_win_rate_by_sector_pct": cov["macro_win_rate_by_sector_pct"],
+            "macro_win_rate_by_occupation_pct": cov["macro_win_rate_by_occupation_pct"],
+            "gdpval_report": {"coverage": cov},
+        }
+
+    s1 = _make_shard("1/2", s1_traces)
+    s2 = _make_shard("2/2", s2_traces)
+    assert s1["macro_win_rate_by_sector_pct"] == 50.0
+    assert s2["macro_win_rate_by_sector_pct"] == 50.0
+
+    merged = merge_suite("gdpval", [s1, s2])
+    # Union: 10/21 wins -> 47.62%; Info 2/10 (0.2), Mfg 8/11 (0.72727...) -> macro 46.36%
+    assert merged["accuracy"] == 47.62
+    assert merged["macro_win_rate_by_sector_pct"] == 46.36
+    assert merged["macro_win_rate_by_occupation_pct"] == 46.36
+    assert "coverage" in merged
+    cov = merged["coverage"]
+    assert cov["starting_tasks"] == 23
+    assert cov["reference_eligible_tasks"] == 22
+    assert cov["scored_tasks"] == 21
+    assert cov["by_sector"]["Information"]["no_reference_by_reason"]["no_text_rendering"] == 1
+    assert "coverage" not in (merged.get("merge_unreconciled_fields") or {})
+    assert "macro_win_rate_by_sector_pct" not in (merged.get("merge_unreconciled_fields") or {})
+    assert "macro_win_rate_by_occupation_pct" not in (
+        merged.get("merge_unreconciled_fields") or {}
+    )
+
+    # Merging shards with 0 scored tasks omits macro_win_rate_by_*_pct
+    empty_s1 = _make_shard("1/2", [
+        _trace("t_e1", 0, "Information", "Writers",
+               status="NO_REFERENCE", no_ref_reason="no_deliverable_shipped")
+    ])
+    empty_s2 = _make_shard("2/2", [
+        _trace("t_e2", 1, "Manufacturing", "Engineers", judge_grade="JUDGE_OUTAGE")
+    ])
+    merged_empty = G.merge_shards([empty_s1, empty_s2])
+    assert merged_empty["accuracy"] is None
+    assert merged_empty["coverage"]["scored_tasks"] == 0
+    assert "macro_win_rate_by_sector_pct" not in merged_empty
+    assert "macro_win_rate_by_occupation_pct" not in merged_empty
+
 
