@@ -4535,7 +4535,7 @@ def anchors(entry: Optional[Dict[str, Any]]) -> Dict[str, str]:
 #: `synced` is the date the module's current verdict-relevant behaviour was declared; bump it when
 #: an edit can change a verdict of any suite that imports it.
 SHARED_SYNC: Dict[str, Dict[str, str]] = {
-    "base": {"synced": "2026-10-22",
+    "base": {"synced": "2026-12-08",
              "method": ("the eval engine every native suite runs through (run_eval_suite): "
                         "requests, sampling and token budgets, answer handling, the Gemini judge "
                         "cascade, harness-error accounting, attempts and shards; code "
@@ -4545,7 +4545,9 @@ SHARED_SYNC: Dict[str, Dict[str, str]] = {
                         "400s retried with a lower max_tokens; a reply at a max_tokens a retry "
                         "lowered is not counted at the official cap; a refused return_token_ids "
                         "field is retried without it; the sample-meta identity keys are not sent "
-                        "as request fields (SAMPLE_META_BOOKKEEPING_KEYS)")},
+                        "as request fields (SAMPLE_META_BOOKKEEPING_KEYS); 2026-12-08: an empty "
+                        "reply a batch scorer grades as a judge failure is counted once in "
+                        "failed_requests, as an empty response, not again as a judge failure")},
     "limit_plan": {"synced": "2026-10-09.2",
                    "method": ("the --eval-limit plan every suite logs at its start and records as "
                               "eval_limit_plan (samples, per-setting counts, attempts per sample, "
@@ -5293,7 +5295,7 @@ CODE_FP: Dict[str, str] = {
     "amc_aime": "6763dc4e600cbf8d",
     "api_bank": "dd846408ab4638b5",
     "arc_agi": "fdf47ea3af8a135a",
-    "base": "be2696bf62771c98",
+    "base": "7c2b961d3efe6530",
     "beam_128k": "d81703aef5ab872a",
     "bfcl": "d72df2e041984d98",
     "bfcl_live": "a386bfd6bb032473",
@@ -5403,7 +5405,7 @@ FP_ANCHORS: Dict[str, str] = {
     "amc_aime": "6c69c599e5ccd2f7",
     "api_bank": "5017e44c4cb0f7bc",
     "arc_agi": "6647fbee1910387f",
-    "base": "11b9b68b3b48598e",
+    "base": "1ea6596211c0632d",
     "beam_128k": "edbfdde3fb426c32",
     "bfcl": "7b3aa73d3137646f",
     "bfcl_live": "67934a4134db8770",

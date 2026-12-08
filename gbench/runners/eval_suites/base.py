@@ -4496,9 +4496,13 @@ async def _run_suite_async(
         # fourth time.
         JUDGE_FAILURE_GRADES = ("judge_error", "unparsed", "JUDGE_FAILED")
         # (A request that got no reply from the endpoint is counted there, not as a judge event.)
+        # A suite that still sends an empty reply to the judge (charxiv's descriptive batches)
+        # can mark it with a judge failure grade; it stays counted once, as an empty response,
+        # or a run with one scored sample would read as "nothing was scored".
         judge_failed = [t for t in sample_traces
                         if str(t.get("judge_grade") or "") in JUDGE_FAILURE_GRADES
-                        and t.get("sample_idx") not in harness_errors]
+                        and t.get("sample_idx") not in harness_errors
+                        and t.get("sample_idx") not in empty_idxs]
         judge_failures = len(judge_failed)
         judge_failed_idxs = {t.get("sample_idx") for t in judge_failed}
         failed_requests += judge_failures

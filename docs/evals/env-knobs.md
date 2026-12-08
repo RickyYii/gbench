@@ -319,7 +319,8 @@ at its start and records it in its result as `eval_limit_plan`.
   (`scoring_excluded`: a grader failure, a sample it cannot measure) also makes the status
   `completed_with_errors` (`scoring_excluded N` in the reason; a judge failure, judge_grade
   judge_error, unparsed or JUDGE_FAILED, is named once, under `judge failures N, of which M left out
-  of the score`), unless the suite marks it `excluded_by_protocol` (an exclusion the benchmark's own
+  of the score`; an empty reply that still went to the judge and got one of those grades is counted
+  once, as an empty response), unless the suite marks it `excluded_by_protocol` (an exclusion the benchmark's own
   metric makes). When nothing is scored (every sample a harness error, a judge outage or left out of
   the score, in any mix) the status is `failed`, `accuracy` is null and `accuracy_withheld_reason`
   names the causes, never 0. pass@k counts only scored attempts; pass^k counts only the samples
