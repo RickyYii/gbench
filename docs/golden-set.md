@@ -24,7 +24,7 @@ Pass `--golden-track` to run either track alone or both together (`all`, the def
 Key verification mechanisms:
 
 - Two-sided presence matching: matchers (`contains_all`, `refusal`) require expected tokens (`expected_outputs`) and forbid unwanted ones (`expected_not_contains`). Refusal markers and forbidden strings normalize typographic apostrophes (U+2019 to ASCII `'`). The paired `chat_template` cases also forbid the served model's own chat-template tokens, read from its tokenizer at run time.
-- Python execution matcher (`python_exec`): for `code_canonical` and `code_debug_fix`, gBench extracts the generated Python block and executes unit-test assertions in an isolated sandbox.
+- Python execution matcher (`python_exec`): for `code_canonical` and `code_debug_fix`, gBench extracts the generated Python block and executes unit-test assertions in an isolated sandbox. The code runs as a module that is not `__main__`, so its own demo or test block does not run, and the case passes only when every assertion has run: code that exits before them (`sys.exit(0)`, a `unittest.main()` block) fails.
 - Closed-loop agentic rollout (`agentic_loop`): runs multi-turn tool-call loops with mock tool outputs (`agentic_multi_turn_tool_loop` non-streaming, `agentic_multi_turn_thinking_stream_loop` streaming with thinking enabled) and checks full tool execution, state carryover, and final answer correctness.
 - Media: local images are sent as Base64 data URIs (`data:image/...;base64,...`) in `image_url` parts, and audio as Base64 in `input_audio` parts.
 - Summary breakdown: `summary.json` records `golden_track`, `by_track`, `by_category`, `chat_template_leak_check`, and `twin_diagnostics` (per-pair causal attribution for the 4 chat-template pairs).
