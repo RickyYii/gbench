@@ -108,6 +108,45 @@ def test_a_run_of_only_excluded_judge_failures_withholds_its_score():
         "score)")
 
 
+def _run_replies(replies, marks):
+    """run_eval_suite over samples answered with `replies`, then a batch scorer applying `marks`."""
+    async def _fake_send(**k):
+        return _ok(replies[int(k["messages"][0]["content"][1:])])
+
+    async def scorer(traces):
+        for t in traces:
+            t["status"] = "OK"
+            t["is_correct"] = True
+            t.update(marks.get(t["sample_idx"], {}))
+
+    samples = [([{"role": "user", "content": f"q{i}"}], "A", {}) for i in range(len(replies))]
+    with mock.patch.object(base, "_send_single_request", _fake_send):
+        return base.run_eval_suite(eval_name="unit_w2r", model_name="m", base_url="http://x",
+                                   concurrency=2, samples=samples, max_output_tokens=64,
+                                   async_eval_fn=scorer)
+
+
+def test_an_empty_reply_the_judge_failed_on_is_counted_once():
+    """An empty reply a suite still sends to the judge (charxiv's descriptive batches) and
+    marks JUDGE_FAILED is one failed request, not two: the other sample was scored, so the
+    run is not "nothing was scored" and its score is kept."""
+    res = _run_replies(["", "A"], {0: {"judge_grade": "JUDGE_FAILED", "scoring_excluded": True,
+                                       "is_correct": False}})
+    assert res["failed_requests"] == 1 and res["empty_responses"] == 1
+    assert res["judge_failures"] == 0
+    assert res["status"] == "completed_with_errors" and res["accuracy"] == 100.0
+
+
+def test_a_run_of_empty_replies_the_judge_failed_on_is_failed():
+    """Every reply empty and every one graded judge_error: nothing was scored, so the run is
+    failed, as the same run without the judge grade is, not a 0.00% score."""
+    res = _run_replies(["", ""], {i: {"judge_grade": "judge_error", "is_correct": False}
+                                  for i in range(2)})
+    assert res["failed_requests"] == 2 and res["total_questions"] == 2
+    assert res["status"] == "failed"
+    assert res["status_reason"].startswith("nothing was scored: failed_requests 2 ")
+
+
 def test_the_env_knobs_guide_says_how_a_judge_failure_is_named():
     knobs = _flat(_read("docs/evals/env-knobs.md"))
     assert ("is named once, under `judge failures N, of which M left out of the score`"
