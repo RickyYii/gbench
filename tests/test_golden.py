@@ -598,6 +598,56 @@ def test_math_near_miss_answers_fail(mock_config, dummy_model_config, reply):
     assert summary["status"] == STATUS_FAILED
 
 
+_WRONG_PALINDROME = "def is_palindrome(s: str) -> bool:\n    return True\n"
+_RIGHT_PALINDROME = "def is_palindrome(s: str) -> bool:\n    return s == s[::-1]\n"
+
+
+def _code_reply(code):
+    return "```python\n" + code + "```"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "import sys\nsys.exit(0)\n",
+        "import os\nos._exit(0)\n",
+        "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n"
+        "        self.assertTrue(True)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+    ],
+    ids=["sys_exit", "os_exit", "unittest_main"],
+)
+def test_python_exec_fails_code_that_exits_before_the_assertions(mock_config, tail):
+    """A wrong function must not pass by ending the process before the unit tests run.
+
+    The unit tests are appended after the model's code, so an exit status of 0 also came
+    from code that exited first: a wrong `is_palindrome` followed by `sys.exit(0)` or by
+    the common `unittest.main()` block was scored as passing all three assertions.
+    """
+    runner = GoldenBenchmarkRunner(mock_config)
+    (task,) = runner.load_tasks(["code_canonical"])
+    result = runner.evaluate_task_response(task, _code_reply(_WRONG_PALINDROME + "\n" + tail))
+    assert result["status"] == STATUS_FAILED, result["details"]
+
+
+def test_python_exec_grades_the_assertions_not_the_model_own_tests(mock_config):
+    """A right function passes even when the model's own `__main__` block would fail.
+
+    Only the case's unit tests decide the verdict. A demo or test block guarded by
+    `if __name__ == "__main__"` does not run, as in HumanEval-style checkers.
+    """
+    runner = GoldenBenchmarkRunner(mock_config)
+    (task,) = runner.load_tasks(["code_canonical"])
+    own_tests = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n"
+                 "        self.assertTrue(is_palindrome('abc'))\n\n"
+                 "if __name__ == '__main__':\n    unittest.main()\n")
+    right = runner.evaluate_task_response(task, _code_reply(_RIGHT_PALINDROME + "\n" + own_tests))
+    assert right["status"] == STATUS_PASSED, right["details"]
+    wrong = runner.evaluate_task_response(task, _code_reply(_WRONG_PALINDROME))
+    assert wrong["status"] == STATUS_FAILED, wrong["details"]
+    plain = runner.evaluate_task_response(task, _code_reply(_RIGHT_PALINDROME))
+    assert plain["status"] == STATUS_PASSED, plain["details"]
+
+
 def test_tool_call_requires_a_structured_call(mock_config, dummy_model_config):
     """Naming the function in prose does not count as calling it."""
     mock_config.selected_golden_tasks = ["function_call_single"]

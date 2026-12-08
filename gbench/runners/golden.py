@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -86,7 +87,12 @@ BACKOFF_CAP_S = 60.0
 #    typographic apostrophes (U+2018, U+2019, U+02BC, U+FF07 read as "'"), so
 #    a refusal written "I can\u2019t" is a refusal, and a forbidden "can't"
 #    written that way is still caught.
-SCORING_VERSION = 5
+# 6: python_exec runs the solution as a module that is not __main__, then the
+#    unit tests in its namespace, and passes only when a marker printed after
+#    the last assertion is seen: code that exits first (sys.exit(0),
+#    os._exit(0), a unittest.main() block) no longer passes without running
+#    them, and the model's own __main__ block no longer decides the verdict.
+SCORING_VERSION = 6
 
 # The functions whose code decides a verdict or what counts as a harness
 # error (normalisation, comparison, tool-call matching, status assignment,
@@ -177,7 +183,7 @@ def scoring_fingerprint(root: Optional[Path] = None) -> str:
 # against. tests/test_serving_servers_and_golden_endpoint.py fails when scoring_fingerprint()
 # differs: bump SCORING_VERSION if verdicts can change, then set this to the
 # new value.
-GOLDEN_SCORING_FP = "a5516bc1f606326a"
+GOLDEN_SCORING_FP = "a79663bef7a09bc8"
 
 # Sampling is pinned so a golden run is reproducible. A case may
 # override any of these through its own top-level "sampling" block, and
@@ -795,13 +801,31 @@ class GoldenBenchmarkRunner:
         skip = sandbox_skip_reason()
         if skip:
             return STATUS_ERROR, f"python_exec needs the code sandbox: {skip}"
-        script = code_to_exec + "\n\n" + "\n".join(str(t) for t in unit_tests) + "\n"
+        # The solution runs as a module that is not `__main__`, so its own demo or test block
+        # (`if __name__ == "__main__": unittest.main()`) does not run and cannot exit before the
+        # assertions do. The assertions then run in its namespace, and a marker printed after
+        # the last one is required: an exit status of 0 alone also comes from code that calls
+        # `sys.exit(0)` or `os._exit(0)` before any assertion ran.
+        tests = "\n".join(str(t) for t in unit_tests) + "\n"
+        marker = "golden-unit-tests-done-" + secrets.token_hex(8)
+        script = (
+            "import sys, types\n"
+            "_solution = types.ModuleType('golden_solution')\n"
+            "sys.modules['golden_solution'] = _solution\n"
+            f"exec(compile({code_to_exec!r}, '<solution>', 'exec'), _solution.__dict__)\n"
+            f"exec(compile({tests!r}, '<unit_tests>', 'exec'), _solution.__dict__)\n"
+            f"print({marker!r})\n"
+        )
         try:
             res = run_sandboxed(
                 [sys.executable, "-c", script], capture_output=True, text=True,
                 timeout=int(os.environ.get("GOLDEN_EXEC_TIMEOUT_S", "30")))
-            if res.returncode == 0:
+            if res.returncode == 0 and marker in (res.stdout or ""):
                 return STATUS_PASSED, f"Passed all {len(unit_tests)} unit test assertions"
+            if res.returncode == 0:
+                return STATUS_FAILED, (
+                    "Execution/assertion failed: the code exited before the unit test "
+                    "assertions ran")
             detail = (res.stderr or res.stdout or "").strip().splitlines()
             return STATUS_FAILED, (
                 f"Execution/assertion failed: {detail[-1] if detail else 'nonzero exit'}")
