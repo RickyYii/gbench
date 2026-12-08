@@ -134,3 +134,41 @@ def test_max_output_tokens_required_for_eval_runs(capsys):
               "--tokenizer", "google/gemma-4-E4B-it"])
     assert "max-output-tokens is required" in capsys.readouterr().err
 
+
+@pytest.mark.parametrize("valid,cv,verdict", [
+    (False, 38.5, "FAIL"),
+    (True, 1.2, "OK"),
+    (None, None, "n/a"),
+])
+def test_throughput_row_reports_the_repeatability_verdict(capsys, valid, cv, verdict):
+    """A throughput row shows the run's own repeatability verdict, as a serving row does.
+
+    The runner records `output_tokens_per_second_repeatability_valid` from
+    --max-cv-percent; a row printed with a fixed OK hid a run that failed it.
+    """
+    from gbench.cli import print_results_summary
+    from gbench.core.config import BenchmarkConfig
+    for btype, mode in (("throughput", "text"), ("throughput_multimodal", "MM")):
+        row = {"benchmark_type": btype, "model_short": "m", "campaign": "c",
+               "input_length": 128, "output_length": 128,
+               "output_tokens_per_second_mean": 1567.0,
+               "output_tokens_per_second_cv_percent": cv,
+               "output_tokens_per_second_repeatability_valid": valid}
+        print_results_summary([row], BenchmarkConfig())
+        out = capsys.readouterr().out
+        line = next(ln for ln in out.splitlines()
+                    if ln.startswith("m ") and f" {mode} " in ln and "1567" in ln)
+        assert line.split()[-1] == verdict, line
+
+
+def test_throughput_row_without_a_recorded_verdict_stays_ok(capsys):
+    """An older result with no repeatability field still reads OK, as serving does."""
+    from gbench.cli import print_results_summary
+    from gbench.core.config import BenchmarkConfig
+    row = {"benchmark_type": "throughput", "model_short": "m", "campaign": "c",
+           "input_length": 128, "output_length": 128,
+           "output_tokens_per_second": 900.0}
+    print_results_summary([row], BenchmarkConfig())
+    line = next(ln for ln in capsys.readouterr().out.splitlines()
+                if ln.startswith("m ") and "900" in ln)
+    assert line.split()[-1] == "OK", line

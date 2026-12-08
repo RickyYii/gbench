@@ -3459,7 +3459,11 @@ def print_results_summary(results: list[dict], config: BenchmarkConfig):
             cv_s = f"{cv:.1f}%" if isinstance(cv, (int, float)) else ("n/a" if cv is None else str(cv))
             if mode == 'MM':
                 has_mm = True
-            print(f"{model:<20} {camp:<14} {mode:<5} {in_out:<12} {tp_s:<11} {cv_s:<7} OK")
+            # The runner's --max-cv-percent verdict on output tok/s; None when there was one
+            # iteration. Older results carry no verdict and read OK, as the serving rows do.
+            ok = r.get('output_tokens_per_second_repeatability_valid', True)
+            ok_s = 'n/a' if ok is None else ('OK' if ok else 'FAIL')
+            print(f"{model:<20} {camp:<14} {mode:<5} {in_out:<12} {tp_s:<11} {cv_s:<7} {ok_s}")
         for r, mode in thr_fail:
             model = r.get('model', 'N/A')[:20]; camp = str(r.get('campaign', '-'))[:14]
             in_out = f"{r.get('input_length','?')}/{r.get('output_length','?')}"
